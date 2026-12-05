@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>ServiceFabric.Aspire.Hosting</PackageId>
+    <Version>0.1.0-alpha.2</Version>
+    <Description>Local Windows Service Fabric integration for Aspire AppHosts.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/igor-nesterov/aspire-service-fabric</RepositoryUrl>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Aspire.Hosting" />
+    <EmbeddedResource Include="Scripts/FabricLift*.ps1" WithCulture="false" LogicalName="FabricLift.Scripts.%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

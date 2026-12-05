@@ -1,0 +1,78 @@
+name: Windows CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    outputs:
+      artifact-id:
+        description: Immutable package artifact from this manual release run
+        value: ${{ jobs.pack.outputs.artifact-id }}
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
+
+      - name: Require release tag to point into main history
+        if: github.ref_type == 'tag'
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Build solution, including tests and sample
+        run: dotnet build FabricLift.slnx --configuration Release
+
+      - name: Run portable tests on hosted Windows
+        run: >-
+          dotnet test tests/ServiceFabric.Aspire.Hosting.Tests/ServiceFabric.Aspire.Hosting.Tests.csproj
+          -c Release --no-build --filter "TestCategory=Portable"
+          -- RunConfiguration.TreatNoTestsAsError=true
+
+      - name: Pack hosting library only
+        run: >-
+          dotnet pack src/ServiceFabric.Aspire.Hosting/ServiceFabric.Aspire.Hosting.csproj
+          --configuration Release --no-build --output artifacts/packages
+
+      - name: Verify single package identity and release tag
+        shell: pwsh
+        run: |
+          $packages = @(Get-ChildItem -LiteralPath 'artifacts/packages' -File -Filter '*.nupkg')
+          if ($packages.Count -ne 1) { throw 'Expected exactly one NuGet package.' }
+          $archive = [IO.Compression.ZipFile]::OpenRead($packages[0].FullName)
+          try {
+            $nuspec = [xml]::new()
+            $nuspec.Load($archive.GetEntry('ServiceFabric.Aspire.Hosting.nuspec').Open())
+          } finally {
+            $archive.Dispose()
+          }
+          $metadata = $nuspec.package.metadata
+          if ($metadata.id -cne 'ServiceFabric.Aspire.Hosting' -or
+              $packages[0].Name -cne "$($metadata.id).$($metadata.version).nupkg") {
+            throw 'Unexpected package ID or filename.'
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$($metadata.version)") {
+            throw "Release tag must be v$($metadata.version)."
+          }
+
+      - name: Save verified package for this dispatch only
+        if: github.event_name == 'workflow_dispatch'
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-${{ github.run_attempt }}
+          path: artifacts/packages/*.nupkg
+          if-no-files-found: error
