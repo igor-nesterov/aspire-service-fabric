@@ -1,0 +1,65 @@
+name: Publish to NuGet
+
+on: workflow_dispatch
+
+permissions: {}
+
+# Owner setup before dispatch:
+# 1. Protect main (require PR review and Windows CI). Restrict v* tag creation to
+#    release maintainers, block tag updates/deletions, and tag reviewed main commits.
+# 2. Settings > Environments > nuget: require reviewers, prevent self-review and
+#    disable admin bypass. Allow selected branch main and selected tag v* only.
+#    Set environment variable NUGET_USER to the policy creator's NuGet profile name.
+# 3. nuget.org > Trusted Publishing: select the package owner and add a GitHub
+#    policy for igor-nesterov / aspire-service-fabric, file release.yml, environment
+#    nuget. Scope pushes to ServiceFabric.Aspire.Hosting (allow new package for
+#    first publish; new versions thereafter). Do not create an API key secret.
+
+jobs:
+  prepare:
+    if: >-
+      github.repository == 'igor-nesterov/aspire-service-fabric' &&
+      github.ref_protected &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.artifact-id != ''
+    runs-on: windows-2025
+    timeout-minutes: 10
+    environment: nuget
+    permissions:
+      id-token: write
+    steps:
+      # Same-run upload/download use the runner's artifact service token, not
+      # GITHUB_TOKEN. No Actions API grant or PAT needed. No checkout in this job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact-id }}
+          path: incoming
+          digest-mismatch: error
+
+      - name: Locate the single verified package
+        id: package
+        shell: pwsh
+        run: |
+          $packages = @(Get-ChildItem -LiteralPath 'incoming' -Recurse -Force -File -Filter '*.nupkg')
+          if ($packages.Count -ne 1) { throw 'Expected exactly one package from the prepare job.' }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "path=$($packages[0].FullName)"
+
+      - name: Get short-lived NuGet key
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USER }}
+
+      - name: Push verified package
+        shell: pwsh
+        env:
+          PACKAGE_PATH: ${{ steps.package.outputs.path }}
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push $env:PACKAGE_PATH --source https://api.nuget.org/v3/index.json --api-key $env:NUGET_API_KEY

@@ -1,150 +1,109 @@
 # FabricLift
 
-**Service Fabric, meet your Aspire inner loop.**
+See your local Windows Service Fabric cluster and node health in the Aspire
+dashboard without redeploying your apps or changing the cluster. FabricLift is
+a local development tool; Service Fabric still runs and places your services.
 
-[![Stage: design preview](https://img.shields.io/badge/stage-design_preview-orange)](#project-status)
-[![Target: Windows](https://img.shields.io/badge/target-Windows-blue)](#limitations)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+**First source alpha:** [`ServiceFabric.Aspire.Hosting` `0.1.0-alpha.2`](src/ServiceFabric.Aspire.Hosting/ServiceFabric.Aspire.Hosting.csproj)
+for [.NET 10](global.json) and [Aspire 17.0.1](Directory.Packages.props).
+Unpublished on NuGet.org; run the sample from source or pack it locally.
 
-FabricLift is a planned Aspire hosting integration for running Service Fabric applications on a local Windows development cluster.
+## First run: observe your existing cluster
 
-The goal: describe a small cluster in your AppHost, bring it to a healthy state, and run existing Service Fabric applications alongside the rest of your Aspire environment.
+Use Windows with the .NET 10 SDK, a trusted ASP.NET Core development certificate,
+and Windows PowerShell 5.1 with policy permitting local scripts. Observation
+needs a running local Service Fabric cluster and its management cmdlets.
+For native bundle generation, provisioning, and deployment, install Service
+Fabric runtime **11.3.365.1** and SDK **8.3.365.1**.
 
-> **Not an installable extension yet.** This repository currently contains documentation and a license only. No NuGet package, implementation, sample AppHost, or build/publish workflow has shipped.
+From the repository root in Windows PowerShell:
 
-## Why FabricLift?
-
-Service Fabric applications do not stop being useful when your development workflow moves to Aspire. But starting a cluster, matching its configuration, deploying packages, and checking readiness are separate steps today.
-
-FabricLift aims to connect those steps:
-
-- **One development entry point:** declare the local cluster in an AppHost.
-- **Small, configurable topology:** request 1-7 logical nodes for local development.
-- **Honest readiness:** wait for cluster and system-service health, not just a running Windows service.
-- **Keep Service Fabric in charge:** Service Fabric still manages replicas, placement, and application activation.
-
-This is a development integration, not a replacement for Service Fabric or a production cluster deployment tool.
-
-## Project status
-
-| Item | Status |
-| --- | --- |
-| Project name | **FabricLift** |
-| Repository | `igor-nesterov/aspire-service-fabric` |
-| Planned NuGet package | `ServiceFabric.Aspire.Hosting` |
-| Planned first release | `0.1.0-alpha.1` |
-| Initial Aspire dependency candidate | `13.2.2`, found in the development machine's local NuGet cache |
-| Current deliverable | README and MIT license |
-
-Aspire SDK/framework compatibility has not been build-tested for this project. Package naming and the proposed API remain subject to implementation and NuGet namespace availability.
-
-## Intended workflow
-
-```text
-AppHost settings
-    |
-    v
-Check prerequisites and existing cluster
-    |
-    +-- Matching topology --> Reuse, or start if stopped
-    |
-    +-- Missing/different --> Generate and validate configuration
-                                  |
-                                  v
-                         Approve privileged setup
-                         and any destructive reset
-                                  |
-                                  v
-                         Provision and start cluster
-    |
-    v
-Verify expected nodes and system-service health
-    |
-    v
-Deploy application packages and verify service readiness
+```powershell
+dotnet dev-certs https --trust
+$env:FabricLift__Mode = 'observe'
+dotnet run --project .\samples\FabricLift.AppHost
 ```
 
-These are planned behaviors, not features available today:
+Open the dashboard URL printed by AppHost. Look for `fabric`, its node rows,
+and cluster and Upgrade Orchestration Service (UOS) health. The sample expects
+**one `Worker` node** at `127.0.0.1:19000`; for a different topology, change the
+type names and counts in [the sample's cluster declaration](samples/FabricLift.AppHost/Program.cs)
+to match your cluster. A mismatch is reported in Aspire, not fixed by changing
+Service Fabric. The `guest` row stays `Waiting`: nothing is provisioned or deployed.
 
-1. Validate the requested node count, installed runtime, permissions, endpoints, and cluster ownership.
-2. Generate a consistent configuration bundle before changing a running cluster.
-3. Reuse a matching cluster. Application-only changes must not trigger cluster recreation.
-4. Require explicit approval before replacing a cluster and potentially losing application state.
-5. Use an elevated provisioning process where required; do not require the entire AppHost to run as administrator.
-6. Report readiness only after the expected nodes and required system services are healthy.
-7. Leave the cluster and its data intact when AppHost exits by default.
+**No cluster?** [Generate a bundle offline](samples/README.md) with the pinned
+runtime and SDK installed, or pack the library without starting a cluster:
 
-## What the experiments established
+```powershell
+dotnet pack .\src\ServiceFabric.Aspire.Hosting\ServiceFabric.Aspire.Hosting.csproj -c Release -o .\artifacts\packages
+```
 
-Manual experiments on one Windows workstation with approximately 32 GB RAM established:
+## Describe your topology in AppHost
 
-| Experiment | Observed result |
-| --- | --- |
-| Custom standalone manifest with 10 logical nodes | All ten nodes reached `Up` and reported `Ok`; cluster health was observed as `Ok`. |
-| Custom cluster with `Stateful`, `Worker`, and `Gateway` native node types | One node of each type reached `Up` / `Ok`. Overall cluster and Upgrade Orchestration Service health passed three consecutive checks after bootstrap metadata was supplied. |
-| Seven nodes arranged as five `Stateful`, one `Worker`, and one `Gateway`, all on one IP | Manifest validation passed, but endpoint inspection exposed port collisions among the five `Stateful` nodes. This layout was **not deployed**. |
+With `using ServiceFabric.Aspire.Hosting;`, use this in place of the sample's
+cluster and guest declarations. Keep its mode switch for the opt-in modes below.
 
-The tested machine used Service Fabric runtime **11.3.365.1** and SDK **8.3.365.1**. These observations are not a compatibility certification, automated test suite, or guarantee for other machines.
+```csharp
+var cluster = builder.AddServiceFabricCluster("fabric",
+    new ServiceFabricNodeType("Stateful", 1),
+    new ServiceFabricNodeType("StatelessApi", 2),
+    new ServiceFabricNodeType("StatelessWorker", 1));
 
-No application workload, five-replica stateful service, production placement policy, or cross-machine failover was validated. The name `Stateful` identifies a node type; it does not mean a stateful application was deployed.
+cluster.AddServiceFabricApplication("guest", "fabric:/FabricLiftGuest",
+    Path.Combine(AppContext.BaseDirectory, "GuestPackage"),
+    new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == StatelessApi" });
+```
 
-### Why the complete bootstrap matters
+This declaration only observes unless you opt in. If deployed, the
+[sample guest manifest](samples/FabricLift.AppHost/GuestPackage/ApplicationManifest.xml)
+requests **one instance total** on either eligible `StatelessApi` node, not two
+instances. One AppHost supports one cluster with 1-8 native node types (unique
+ignoring case) and 1-3 logical nodes per type. They share one host: no HA.
 
-Calling `New-ServiceFabricNodeConfiguration` created the nodes but did not supply every artifact expected by standalone cluster services.
+## Choose what FabricLift may do
 
-The Upgrade Orchestration Service initially crashed because it lacked:
+| `FabricLift__Mode` | [AppHost API](src/ServiceFabric.Aspire.Hosting/ServiceFabricHostingExtensions.cs) | Effect |
+| --- | --- | --- |
+| `observe` (default) | `AddServiceFabricCluster(name, params ServiceFabricNodeType[] nodeTypes)` with no mode opt-in | Read health and topology only. |
+| `bundle` | `GenerateConfigurationBundle(workRoot, dataRoot, logRoot)` | Generate and validate configuration; show bundle path and manifest pin in Aspire. No cluster start or deployment. |
+| `fresh` | `UseDedicatedCluster(workRoot, dataRoot, logRoot)` | Provision on a clean, disposable, dedicated Windows host as administrator; deploy only after readiness. |
+| `existing` | `UseExistingCluster(manifestSha256)` | Allow deployment only to a running FabricLift cluster with matching topology and a known 64-hex manifest SHA-256 pin. Don't provision or adopt. |
 
-- `ClusterConfigMetadata.json`: the serialized baseline cluster resource.
-- `ClusterConfig.json`: the original configuration used by its backup mechanism.
+Use distinct, nonoverlapping absolute local directories for the three roots.
+See [sample settings](samples/README.md) for environment variable names and
+deployment record locations. If you lack a dedicated host, leave your cluster
+unchanged in `observe`.
 
-Supplying the matching artifacts restored health. The experimental repair used a private DeploymentManager method through reflection. That is version-sensitive and **not a supported, stable API contract** for a reusable package.
+The generated cluster uses unsecured loopback addresses; loopback is not proof
+of listener isolation. Use an isolated machine. The HTTP gateway and reverse
+proxy are off, so use Aspire or native Service Fabric PowerShell over TCP at
+`127.0.0.1:19000`, not Service Fabric Explorer.
 
-The implementation must use the complete supported provisioning path where possible. Any unavoidable internal dependency needs explicit version gating, documented limitations, and repeatable tests. Manifest validation alone is not enough.
+Stopping AppHost leaves Service Fabric, deployments, image-store content, and
+data in place. Fresh reuse requires matching completed ownership and a healthy
+cluster. Deployment reuse verifies completed records against the live app,
+package, and parameters. A cluster pin alone does not prove app ownership.
+Mismatches, interrupted operations, and unowned registrations fail closed:
+no adoption, destructive upgrades, automatic repair, or teardown.
 
-## Limitations
+## What has run
 
-| Boundary | What it means |
-| --- | --- |
-| **Windows-only initial scope** | Linux, macOS, WSL, and containerized cluster provisioning are not planned for the first alpha. |
-| **Service Fabric must already be installed** | A NuGet package does not replace the Service Fabric runtime or grant administrator privileges. |
-| **1-7 total local nodes, planned** | This is a project policy, not a Service Fabric limit or memory guarantee. Every node count in this range still needs validation. |
-| **Logical nodes share one machine** | They share RAM, CPU, disk, and host failures. They do not reproduce production high availability. |
-| **Native node types own endpoint settings** | Multiple nodes sharing one native type and the same IP can collide on ports. Only one node per native type has been demonstrated successfully here. |
-| **Production placement may not fit locally** | Five replicas constrained to one node type need five eligible nodes. Additional nodes of other types do not satisfy that requirement. |
-| **Placement-role mapping is unproven** | Giving nodes distinct native types plus a shared placement property is a possible later approach, not equivalent to preserving a production `NodeType` constraint. |
-| **Cluster replacement can destroy state** | Applications and persisted data may be lost. Reset must never happen silently. |
-| **Provisioning is machine-wide** | The Windows Service Fabric host service is shared infrastructure, not an isolated resource per AppHost. Concurrent ownership must be controlled. |
-| **UAC is a real boundary** | Some setup operations require elevation. Unattended use requires separately arranged administrative authorization. |
-| **Version compatibility is unverified beyond experiments** | Internal provisioning behavior can change across Service Fabric releases. Unknown versions must not be assumed compatible. |
-| **Local, unsecured development only** | Experiments used loopback addresses and no cluster authentication. They are not a basis for exposing management endpoints to a network. |
-| **No production or Azure cluster management** | Production lifecycle, remote cluster administration, and faithful reproduction of production node-type capacity are out of scope. |
+- **Live observation:** A locally packed NuGet consumer ran an authenticated
+  Aspire dashboard. Aspire reported the cluster and all four nodes `Running`;
+  native checks found all four `Up`/`Ok`, including both `StatelessApi` nodes,
+  with cluster and UOS health `Ok`. App and type inventories were unchanged.
+- **SDK validation only:** A 24-node configuration and the staged guest package
+  with the API placement override passed offline validation. No guest was
+  activated. Clean-host provisioning, live guest activation and placement,
+  rerun reuse, and live 24-node operation remain unverified.
 
-The SDK's local development presets accept one or five nodes. The ten-node experiment used the separate standalone configuration path; it did not add a new preset to Local Cluster Manager.
+## Release and license
 
-## First-alpha roadmap
+Use the [integration guide](tests/FabricLift.Integration.AppHost/README.md) to
+check a packed candidate. Before manually dispatching [Publish to NuGet](.github/workflows/release.yml),
+protect `main` and `v*` tags (tags must match the package version), require
+review on the `nuget` environment, and set `NUGET_USER` to the policy creator.
+The package owner must configure NuGet Trusted Publishing for this workflow
+and environment, allowing the first package publish. Use OIDC, not a stored API key.
 
-- [x] Establish project name, scope, and documented limitations.
-- [ ] Implement version-aware local provisioning and complete bootstrap artifacts.
-- [ ] Add an Aspire resource with configurable node count and meaningful readiness.
-- [ ] Add a small AppHost sample and application deployment smoke test.
-- [ ] Test reuse, recreation, reboot, denied elevation, endpoint conflicts, and interrupted setup on disposable Windows machines.
-- [ ] Build, test, and pack through GitHub Actions.
-- [ ] Publish approved releases to NuGet.org using trusted publishing.
-
-**Implementation starts only after review of this initial repository.** There is no release tag or automatic publication in this first step.
-
-NuGet trusted publishing will require a publisher policy configured by the NuGet package owner. GitHub authentication alone does not authorize publishing to NuGet.org.
-
-## Background reading
-
-- [Aspire custom resources](https://aspire.dev/extensibility/custom-resources/)
-- [Community Toolkit for Aspire](https://github.com/CommunityToolkit/Aspire)
-- [Service Fabric standalone cluster setup](https://learn.microsoft.com/en-us/azure/service-fabric/service-fabric-cluster-creation-for-windows-server)
-- [Service Fabric application deployment lifecycle](https://learn.microsoft.com/en-us/azure/service-fabric/service-fabric-deploy-remove-applications)
-- [Service placement constraints](https://learn.microsoft.com/en-us/azure/service-fabric/service-fabric-cluster-resource-manager-configure-services)
-
-FabricLift is an independent project, not an official Microsoft or Community Toolkit integration.
-
-## License
-
-[MIT](LICENSE) - Copyright (c) 2026 Igor Nesterov.
+Licensed under [MIT](LICENSE).

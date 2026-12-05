@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ServiceFabric.Aspire.Hosting/ServiceFabric.Aspire.Hosting.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ServiceFabric.Aspire.Hosting.Tests/ServiceFabric.Aspire.Hosting.Tests.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/FabricLift.AppHost/FabricLift.AppHost.csproj" />
+    <Project Path="samples/FabricLift.Guest/FabricLift.Guest.csproj" />
+  </Folder>
+</Solution>

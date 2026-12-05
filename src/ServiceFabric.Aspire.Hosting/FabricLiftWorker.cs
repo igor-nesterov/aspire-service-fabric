@@ -1,0 +1,231 @@
+using System.ComponentModel;
+using System.Runtime.Versioning;
+using System.Text;
+using System.Text.Json;
+using Aspire.Hosting.ApplicationModel;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+
+namespace ServiceFabric.Aspire.Hosting;
+
+internal sealed class FabricLiftWorker(
+    ServiceFabricClusterResource cluster,
+    Task resourcesCreated,
+    ResourceNotificationService notifications,
+    ILogger<FabricLiftWorker> logger
+) : BackgroundService
+{
+    private readonly FabricLiftNotifications _state = new(notifications);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            await resourcesCreated.WaitAsync(stoppingToken).ConfigureAwait(false);
+            if (!OperatingSystem.IsWindows())
+            {
+                await PublishClusterFailureAsync(
+                        "FabricLift requires Windows PowerShell 5.1 and a local Service Fabric installation."
+                    )
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            await RunAsync(stoppingToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Stopping AppHost stops observation, not Service Fabric.
+        }
+        catch (Exception exception) when (IsProcessFailure(exception))
+        {
+            logger.LogWarning(
+                "FabricLift setup failed. Check the Windows prerequisites, selected cluster mode and SDK installation."
+            );
+            await PublishClusterFailureAsync(
+                    "FabricLift setup failed. No setup or deployment step will be retried automatically."
+                )
+                .ConfigureAwait(false);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private async Task RunAsync(CancellationToken token)
+    {
+        await _state.PublishStartingAsync(cluster).ConfigureAwait(false);
+        using var process = new FabricLiftProcess(logger);
+        if (cluster.Mode == ServiceFabricClusterMode.Bundle)
+        {
+            var bundle = await process.InvokeAsync(Request("bundle"), token).ConfigureAwait(false);
+            if (
+                !FabricLiftProtocol.IsSha256(bundle.ManifestSha256)
+                || string.IsNullOrWhiteSpace(bundle.BundlePath)
+            )
+            {
+                throw new InvalidOperationException("FabricLift did not return bundle metadata.");
+            }
+
+            await _state.PublishBundleAsync(cluster, bundle).ConfigureAwait(false);
+            return;
+        }
+
+        var pin = cluster.ManifestSha256;
+        if (cluster.Mode == ServiceFabricClusterMode.Fresh)
+        {
+            var fresh = await process.InvokeAsync(Request("fresh"), token).ConfigureAwait(false);
+            pin = fresh.ManifestSha256;
+            if (!FabricLiftProtocol.IsSha256(pin))
+            {
+                throw new InvalidOperationException(
+                    "FabricLift did not return the fresh manifest pin. Deployment is blocked."
+                );
+            }
+        }
+
+        var canDeploy =
+            (cluster.Mode is ServiceFabricClusterMode.Fresh or ServiceFabricClusterMode.Existing)
+            && FabricLiftProtocol.IsSha256(pin);
+        var pendingDeployment = canDeploy && cluster.Applications.Count != 0;
+        var failedDeployments = new HashSet<ServiceFabricApplicationResource>();
+        var ownedDeployments = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var app in cluster.Applications)
+        {
+            await _state.PublishWaitingAsync(app).ConfigureAwait(false);
+        }
+
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        do
+        {
+            FabricLiftProtocol.Response? observation = null;
+            try
+            {
+                observation = await process
+                    .InvokeAsync(
+                        Request(
+                            "observe",
+                            pin,
+                            ownedDeployments: ownedDeployments.Count == 0 ? null : ownedDeployments
+                        ),
+                        token
+                    )
+                    .ConfigureAwait(false);
+            }
+            catch (Exception exception) when (IsProcessFailure(exception))
+            {
+                logger.LogDebug(
+                    "FabricLift could not observe the local cluster. Observation will retry."
+                );
+            }
+
+            var observed =
+                observation ?? new FabricLiftProtocol.Response(null, null, null, null, null, null);
+            var clusterReady = await _state
+                .PublishTopologyAsync(cluster, observed, pin)
+                .ConfigureAwait(false);
+            if (pendingDeployment)
+            {
+                if (!clusterReady)
+                {
+                    continue;
+                }
+
+                foreach (var app in cluster.Applications)
+                {
+                    token.ThrowIfCancellationRequested();
+                    await _state.PublishStartingAsync(app).ConfigureAwait(false);
+                    try
+                    {
+                        var deployment = await process
+                            .InvokeAsync(Request("deploy", pin, app), token)
+                            .ConfigureAwait(false);
+                        if (
+                            !string.Equals(
+                                deployment.ManifestSha256,
+                                pin,
+                                StringComparison.OrdinalIgnoreCase
+                            )
+                            || deployment.Applications
+                                is not [FabricLiftProtocol.Application application]
+                            || !string.Equals(
+                                application.Name,
+                                app.ApplicationName,
+                                StringComparison.Ordinal
+                            )
+                            || application.DeploymentId is not string deploymentId
+                            || !Guid.TryParseExact(deploymentId, "N", out _)
+                        )
+                        {
+                            throw new InvalidOperationException(
+                                "FabricLift did not confirm deployment ownership."
+                            );
+                        }
+
+                        // Submission succeeded even if placement timed out. Poll ownership and readiness without redeploying.
+                        ownedDeployments.Add(app.ApplicationName, deploymentId);
+                    }
+                    catch (Exception exception) when (IsProcessFailure(exception))
+                    {
+                        failedDeployments.Add(app);
+                        await _state
+                            .PublishFailureAsync(
+                                app,
+                                "Deployment failed; verify manifest pin, package and placement."
+                            )
+                            .ConfigureAwait(false);
+                    }
+                }
+
+                pendingDeployment = false;
+                continue;
+            }
+
+            foreach (var app in cluster.Applications.Where(app => !failedDeployments.Contains(app)))
+            {
+                ownedDeployments.TryGetValue(app.ApplicationName, out var deploymentId);
+                await _state
+                    .PublishApplicationAsync(app, observed, clusterReady, deploymentId)
+                    .ConfigureAwait(false);
+            }
+        } while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false));
+    }
+
+    private FabricLiftProtocol.Request Request(
+        string operation,
+        string? pin = null,
+        ServiceFabricApplicationResource? app = null,
+        IReadOnlyDictionary<string, string>? ownedDeployments = null
+    ) =>
+        new(
+            operation,
+            cluster.Endpoint,
+            cluster.NodeTypes,
+            cluster.Roots?.Work,
+            cluster.Roots?.Data,
+            cluster.Roots?.Log,
+            pin,
+            app?.PackagePath,
+            app?.ApplicationName,
+            app?.Parameters,
+            ownedDeployments
+        );
+
+    private async Task PublishClusterFailureAsync(string reason)
+    {
+        foreach (var resource in cluster.Nodes.Cast<IResource>().Concat(cluster.Applications))
+        {
+            await _state.PublishFailureAsync(resource, reason).ConfigureAwait(false);
+        }
+
+        await _state.PublishFailureAsync(cluster, reason).ConfigureAwait(false);
+    }
+
+    private static bool IsProcessFailure(Exception exception) =>
+        exception
+            is IOException
+                or UnauthorizedAccessException
+                or Win32Exception
+                or InvalidOperationException
+                or JsonException
+                or DecoderFallbackException
+                or TimeoutException;
+}

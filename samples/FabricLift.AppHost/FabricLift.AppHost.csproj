@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsAspireHost>true</IsAspireHost>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Aspire.Hosting.AppHost" />
+    <ProjectReference Include="../../src/ServiceFabric.Aspire.Hosting/ServiceFabric.Aspire.Hosting.csproj"
+                      IsAspireProjectResource="false" />
+    <ProjectReference Include="../FabricLift.Guest/FabricLift.Guest.csproj" IsAspireProjectResource="false"
+                      ReferenceOutputAssembly="false" OutputItemType="_GuestAssembly" />
+    <None Update="GuestPackage/**/*.xml" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="StageGuestExecutable" BeforeTargets="CopyFilesToOutputDirectory"
+          DependsOnTargets="ResolveProjectReferences" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Condition="'@(_GuestAssembly)' == ''" Text="FabricLift guest build did not return its output assembly." />
+    <ItemGroup>
+      <_GuestFiles Include="@(_GuestAssembly)" />
+      <_GuestFiles Include="@(_GuestAssembly->'%(RootDir)%(Directory)%(Filename).deps.json')" />
+      <_GuestFiles Include="@(_GuestAssembly->'%(RootDir)%(Directory)%(Filename).runtimeconfig.json')" />
+      <_GuestFiles Include="@(_GuestAssembly->'%(RootDir)%(Directory)%(Filename).exe')" Condition="'$(OS)' == 'Windows_NT'" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_GuestFiles)" DestinationFolder="$(OutDir)GuestPackage/GuestService/Code"
+          SkipUnchangedFiles="true">
+      <Output TaskParameter="CopiedFiles" ItemName="FileWrites" />
+    </Copy>
+  </Target>
+</Project>

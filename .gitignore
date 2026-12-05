@@ -1,0 +1,17 @@
+bin/
+obj/
+/artifacts/
+TestResults/
+.vs/
+.aspire/
+*.nupkg
+*.snupkg
+*.trx
+*.binlog
+*.cer
+*.crt
+*.key
+*.p12
+*.pfx
+*.pem
+*.snk
