@@ -40,6 +40,108 @@ public sealed class ServiceFabricHostingExtensionsTests
 
     [TestMethod]
     [TestCategory("Portable")]
+    public void LongestDashboardLabelsHaveScopedPoliciesDistinctIconsAndCorrectParents()
+    {
+        var builder = CreateBuilder();
+        var clusterName = "f" + new string('a', 54);
+        var types = Enumerable
+            .Range(1, 8)
+            .Select(i => new ServiceFabricNodeType($"T{i}" + new string('a', 61), 3))
+            .ToArray();
+
+        var cluster = builder.AddServiceFabricCluster(clusterName, types).Resource;
+        var nodes = builder.Resources.OfType<ServiceFabricNodeResource>().ToArray();
+
+        Assert.AreEqual(24, nodes.Length);
+        Assert.AreEqual(24, nodes.Select(node => node.Name).Distinct().Count());
+        for (var i = 0; i < nodes.Length; i++)
+        {
+            var node = nodes[i];
+            Assert.AreEqual($"{clusterName}-node-{i + 1} | {node.NodeType}", node.Name);
+            Assert.AreSame(
+                cluster,
+                node.Annotations.OfType<ResourceRelationshipAnnotation>().Single().Resource
+            );
+            var policy = node.Annotations.OfType<NameValidationPolicyAnnotation>().Single();
+            Assert.IsNull(policy.MaxLength);
+            Assert.IsFalse(policy.ValidateStartsWithLetter);
+            Assert.IsFalse(policy.ValidateAllowedCharacters);
+            Assert.IsFalse(policy.ValidateNoConsecutiveHyphens);
+            Assert.IsFalse(policy.ValidateNoTrailingHyphen);
+        }
+
+        Assert.AreEqual(129, nodes[^1].Name.Length);
+        Assert.IsFalse(cluster.Annotations.OfType<NameValidationPolicyAnnotation>().Any());
+        var iconsByType = nodes
+            .GroupBy(node => node.NodeType, StringComparer.OrdinalIgnoreCase)
+            .Select(group =>
+            {
+                var icons = group
+                    .Select(node => node.Annotations.OfType<ResourceIconAnnotation>().Single())
+                    .ToArray();
+                Assert.AreEqual(
+                    1,
+                    icons.Select(icon => (icon.IconName, icon.IconVariant)).Distinct().Count()
+                );
+                return icons[0];
+            })
+            .ToArray();
+        Assert.AreEqual(8, iconsByType.Select(icon => icon.IconName).Distinct().Count());
+        foreach (var icon in iconsByType)
+        {
+            CollectionAssert.Contains(
+                new[]
+                {
+                    "Server",
+                    "Database",
+                    "Cloud",
+                    "Desktop",
+                    "Laptop",
+                    "Globe",
+                    "Cube",
+                    "Home",
+                },
+                icon.IconName
+            );
+            Assert.AreEqual(IconVariant.Filled, icon.IconVariant);
+        }
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void DashboardLabelDoesNotRelaxNativeNodeTypeNames()
+    {
+        var builder = CreateBuilder();
+
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            builder.AddServiceFabricCluster(
+                "fabric",
+                new ServiceFabricNodeType("Worker | Synthetic", 1)
+            )
+        );
+
+        Assert.AreEqual("nodeTypes", exception.ParamName);
+        Assert.IsFalse(builder.Resources.OfType<ServiceFabricClusterResource>().Any());
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void NativeNodeTypeNameRejectsSixtyFourCharacters()
+    {
+        var builder = CreateBuilder();
+
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            builder.AddServiceFabricCluster(
+                "fabric",
+                new ServiceFabricNodeType("n" + new string('a', 63), 1)
+            )
+        );
+
+        Assert.AreEqual("nodeTypes", exception.ParamName);
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
     public void NodeTypeNamesAreUniqueIgnoringCase()
     {
         var builder = CreateBuilder();
@@ -120,13 +222,12 @@ public sealed class ServiceFabricHostingExtensionsTests
         var cluster = CreateBuilder()
             .AddServiceFabricCluster("fabric")
             .UseExistingCluster(new string('a', 64));
-        var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
 
         Assert.ThrowsExactly<InvalidOperationException>(() =>
             cluster.UseDedicatedCluster(
-                Path.Combine(root, "work"),
-                Path.Combine(root, "data"),
-                Path.Combine(root, "log")
+                @"C:\FabricLift\work",
+                @"C:\FabricLift\data",
+                @"C:\FabricLift\log"
             )
         );
 
@@ -239,7 +340,7 @@ public sealed class ServiceFabricHostingExtensionsTests
 
         Assert.AreEqual(boundaryName, cluster.Name);
         Assert.AreEqual(
-            $"{boundaryName}-node-1",
+            $"{boundaryName}-node-1 | Worker",
             builder.Resources.OfType<ServiceFabricNodeResource>().Single().Name
         );
     }
@@ -276,7 +377,9 @@ public sealed class ServiceFabricHostingExtensionsTests
     public void GeneratedNodeResourceCollisionLeavesBuilderUnchanged()
     {
         var builder = CreateBuilder();
-        builder.AddResource(new CustomTestResource("fabric-node-1"));
+        var collision = new CustomTestResource("fabric-node-1 | Worker");
+        collision.Annotations.Add(NameValidationPolicyAnnotation.None);
+        builder.AddResource(collision);
 
         var exception = Assert.ThrowsExactly<ArgumentException>(() =>
             builder.AddServiceFabricCluster("fabric")

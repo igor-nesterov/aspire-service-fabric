@@ -129,7 +129,14 @@ public sealed class FabricLiftOfflineScriptHarness : IDisposable
         );
     }
 
-    public FabricLiftScriptResult RunEntryPoint(string stdinJson, params string[] extraArguments)
+    public FabricLiftScriptResult RunEntryPoint(string stdinJson, params string[] extraArguments) =>
+        RunEntryPoint(stdinJson, mockDedicatedHost: false, extraArguments);
+
+    public FabricLiftScriptResult RunEntryPoint(
+        string stdinJson,
+        bool mockDedicatedHost,
+        params string[] extraArguments
+    )
     {
         var start = new ProcessStartInfo(PowerShellPath)
         {
@@ -155,13 +162,20 @@ public sealed class FabricLiftOfflineScriptHarness : IDisposable
             start.ArgumentList.Add(extra);
         }
 
-        return ExecuteProcess(start, stdinJson);
+        return ExecuteProcess(start, stdinJson, mockDedicatedHost);
     }
 
-    public FabricLiftScriptResult RunIsolatedScript(string scriptBody)
+    public FabricLiftScriptResult RunIsolatedScript(
+        string scriptBody,
+        bool mockDedicatedHost = false
+    )
     {
         var runnerPath = Path.Combine(RootDirectory, $"runner-{Guid.NewGuid():N}.ps1");
-        File.WriteAllText(runnerPath, scriptBody, Utf8NoBom);
+        File.WriteAllText(
+            runnerPath,
+            mockDedicatedHost ? BlockHostCommands + "\n" + scriptBody : scriptBody,
+            Utf8NoBom
+        );
         var start = new ProcessStartInfo(PowerShellPath)
         {
             UseShellExecute = false,
@@ -181,16 +195,51 @@ public sealed class FabricLiftOfflineScriptHarness : IDisposable
         start.ArgumentList.Add("Bypass");
         start.ArgumentList.Add("-File");
         start.ArgumentList.Add(runnerPath);
-        return ExecuteProcess(start, stdinText: string.Empty);
+        return ExecuteProcess(start, stdinText: string.Empty, mockDedicatedHost);
     }
 
-    private FabricLiftScriptResult ExecuteProcess(ProcessStartInfo start, string stdinText)
+    private const string BlockHostCommands = """
+        function Get-ItemProperty { throw 'Registry reads must be mocked.' }
+        function Get-Service { throw 'Service reads must be mocked.' }
+        function Get-Process { throw 'Process reads must be mocked.' }
+        function Get-CimInstance { throw 'CIM reads must be mocked.' }
+        function Get-NetTCPConnection { throw 'TCP reads must be mocked.' }
+        function Get-NetUDPEndpoint { throw 'UDP reads must be mocked.' }
+        function Connect-ServiceFabricCluster { throw 'Cluster connection must be mocked.' }
+        function Get-ServiceFabricApplication { throw 'Application inventory must be mocked.' }
+        function Get-ServiceFabricApplicationType { throw 'Application type inventory must be mocked.' }
+        function Get-ServiceFabricNodeConfiguration { throw 'Node configuration reads must be mocked.' }
+        function New-ServiceFabricNodeConfiguration { throw 'Native configuration must be mocked.' }
+        function Remove-ServiceFabricNodeConfiguration { throw 'Native removal must be mocked.' }
+        function Start-Service { throw 'Service start must be mocked.' }
+        function Stop-Service { throw 'Service stop must be mocked.' }
+        function Restart-Service { throw 'Service restart must be mocked.' }
+        function Set-Service { throw 'Service configuration must be mocked.' }
+        function Set-ItemProperty { throw 'Registry write must be mocked.' }
+        function Remove-ItemProperty { throw 'Registry removal must be mocked.' }
+        """;
+
+    private FabricLiftScriptResult ExecuteProcess(
+        ProcessStartInfo start,
+        string stdinText,
+        bool mockDedicatedHost = false
+    )
     {
         start.Environment["TEMP"] = RootDirectory;
         start.Environment["TMP"] = RootDirectory;
         start.Environment["LOCALAPPDATA"] = RootDirectory;
-        start.Environment["FabricDataRoot"] = Path.Combine(RootDirectory, "native-data");
-        start.Environment["FabricLogRoot"] = Path.Combine(RootDirectory, "native-log");
+        if (mockDedicatedHost)
+        {
+            // Dedicated fixtures stub Service Fabric and registry calls. Only this child
+            // simulates a host without native root environment overrides.
+            start.Environment.Remove("FabricDataRoot");
+            start.Environment.Remove("FabricLogRoot");
+        }
+        else
+        {
+            start.Environment["FabricDataRoot"] = Path.Combine(RootDirectory, "native-data");
+            start.Environment["FabricLogRoot"] = Path.Combine(RootDirectory, "native-log");
+        }
         using var process =
             Process.Start(start)
             ?? throw new InvalidOperationException("Windows PowerShell 5.1 did not start.");

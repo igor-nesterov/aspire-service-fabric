@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Xml.Linq;
@@ -8,6 +11,142 @@ namespace ServiceFabric.Aspire.Hosting.Tests;
 [TestClass]
 public sealed class FabricLiftProtocolAndBundleTests
 {
+    [TestMethod]
+    public void FreshFailureReportsOnlyFixedStageOsCategoryAndEmbeddedScriptLocation()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        File.WriteAllText(
+            Path.Combine(harness.ScriptDirectory, "FabricLift.Operations.ps1"),
+            """
+            function Invoke-FabricLiftRequest {
+                param($Request)
+                $script:FabricLiftFreshStage = 'retiring-remove'
+                [Console]::Error.WriteLine(('private-marker-' * 512))
+                throw [ComponentModel.Win32Exception]::new(5, $Request.privateValue)
+            }
+            """
+        );
+
+        var result = harness.RunEntryPoint(
+            """{"operation":"fresh","privateValue":"private-message"}"""
+        );
+        var failureType = typeof(ServiceFabricClusterResource).Assembly.GetType(
+            "ServiceFabric.Aspire.Hosting.FabricLiftFreshFailure",
+            throwOnError: false
+        );
+        var read = failureType?.GetMethod(
+            "ReadAsync",
+            BindingFlags.Static | BindingFlags.NonPublic
+        );
+        using var stderr = new StringReader(result.Stderr);
+        using var forged = new StringReader(
+            "FABRICLIFT-FRESH retiring-remove private-category C:\\private-file.ps1:5"
+        );
+
+        Assert.AreEqual(1, result.ExitCode);
+        Assert.AreEqual(string.Empty, result.Stdout);
+        StringAssert.Contains(
+            result.Stderr,
+            "FABRICLIFT-FRESH retiring-remove access-denied FabricLift.Operations.ps1:5"
+        );
+        Assert.IsFalse(result.Stderr.Contains("private-message", StringComparison.Ordinal));
+        Assert.IsNotNull(read);
+        var accepted = (Task)read.Invoke(null, [stderr, CancellationToken.None])!;
+        accepted.GetAwaiter().GetResult();
+        var failure = (Exception?)accepted.GetType().GetProperty("Result")?.GetValue(accepted);
+        Assert.IsNotNull(failure);
+        StringAssert.Contains(
+            failure.Message,
+            "retiring-remove; access-denied; FabricLift.Operations.ps1:5"
+        );
+        Assert.IsFalse(failure.Message.Contains("private-marker", StringComparison.Ordinal));
+        var rejected = (Task)read.Invoke(null, [forged, CancellationToken.None])!;
+        rejected.GetAwaiter().GetResult();
+        Assert.IsNull(rejected.GetType().GetProperty("Result")?.GetValue(rejected));
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void PackedShapePreserveRequestReachesBundleOnCleanHost()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var root = Path.Combine(
+            Path.GetPathRoot(harness.RootDirectory)!,
+            $"FL-{Guid.NewGuid():N}"[..15]
+        );
+        var workRoot = Path.Combine(root, "work");
+        File.WriteAllText(
+            Path.Combine(harness.ScriptDirectory, "template.json"),
+            """
+            {
+              "name":"template",
+              "nodes":[{"nodeName":"","iPAddress":"","nodeTypeRef":"","faultDomain":"","upgradeDomain":""}],
+              "properties":{
+                "nodeTypes":[{"name":"","clientConnectionEndpointPort":"","clusterConnectionEndpointPort":"",
+                  "leaseDriverEndpointPort":"","httpGatewayEndpointPort":"","isPrimary":true,
+                  "applicationPorts":{"startPort":"","endPort":""}}],
+                "diagnosticsStore":{"connectionstring":""},
+                "fabricSettings":[
+                  {"name":"Setup","parameters":[{"name":"FabricDataRoot","value":""},
+                    {"name":"FabricLogRoot","value":""},{"name":"SkipFirewallConfiguration","value":""}]},
+                  {"name":"Diagnostics","parameters":[{"name":"ProducerInstances","value":""}]},
+                  {"name":"ServiceFabricEtlFile","parameters":[]},
+                  {"name":"ServiceFabricPerfCtrFolder","parameters":[]},
+                  {"name":"Management","parameters":[{"name":"ImageStoreConnectionString","value":""}]}
+                ]
+              }
+            }
+            """
+        );
+        File.AppendAllText(
+            Path.Combine(harness.ScriptDirectory, "FabricLift.Operations.ps1"),
+            """
+
+            function Assert-FabricLiftAdministrator {}
+            function Open-FabricLiftHostMutex { 'test-mutex' }
+            function Close-FabricLiftHostMutex { param($Mutex) }
+            function Get-ItemProperty { param($LiteralPath, $ErrorAction) [pscustomobject]@{ FabricVersion = '11.3.365.1' } }
+            function Get-FabricLiftDedicatedState {}
+            function Import-FabricLiftServiceFabricModule {}
+            function Get-ServiceFabricNodeConfiguration { param($TimeoutSec, $ErrorAction) $null }
+            function Get-Service { param($Name, $ErrorAction) [pscustomobject]@{ Status = 'Stopped' } }
+            function Get-Process { param($ErrorAction) }
+            function Test-FabricLiftClientListener { param($Endpoint) $false }
+            function Get-NetTCPConnection { param($ErrorAction) }
+            function Get-NetUDPEndpoint { param($ErrorAction) }
+            function Get-FabricLiftHostPortRanges {}
+            function Resolve-FabricLiftSdkInstall { [pscustomobject]@{ TemplatePath = Join-Path $PSScriptRoot 'template.json' } }
+            function Initialize-FabricLiftDedicatedRoot { throw [TimeoutException]::new('Stop at first bundle write.') }
+            """
+        );
+        var request = JsonSerializer.Serialize(
+            new
+            {
+                operation = "fresh",
+                endpoint = "127.0.0.1:19000",
+                workRoot,
+                dataRoot = Path.Combine(root, "data"),
+                logRoot = Path.Combine(root, "log"),
+                nodeTypes = new[]
+                {
+                    new { name = "Stateful", count = 1 },
+                    new { name = "StatelessApi", count = 2 },
+                    new { name = "StatelessWorker", count = 1 },
+                },
+            }
+        );
+
+        var result = harness.RunEntryPoint(request, mockDedicatedHost: true);
+
+        Assert.AreEqual(1, result.ExitCode, result.Stderr);
+        Assert.AreEqual(string.Empty, result.Stdout);
+        StringAssert.Contains(
+            result.Stderr,
+            "FABRICLIFT-FRESH bundle timeout FabricLift.Operations.ps1:"
+        );
+        Assert.IsFalse(Directory.Exists(root), "Clean preflight must not create the root.");
+    }
+
     [TestMethod]
     public void EntryPointRejectsCommandLineArgumentsAndFailsClosedWithoutEchoingSecret()
     {
@@ -37,6 +176,120 @@ public sealed class FabricLiftProtocolAndBundleTests
         Assert.AreEqual(string.Empty, arrayResult.Stdout);
         Assert.AreEqual(1, unknownOpResult.ExitCode);
         Assert.AreEqual(string.Empty, unknownOpResult.Stdout);
+    }
+
+    [TestMethod]
+    public void ProtocolRejectsOverwriteOutsideFreshBeforeInspectingHost()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = harness.RunIsolatedScript(
+            """
+            $ErrorActionPreference = 'Stop'
+            . (Join-Path $PWD 'FabricLift.Common.ps1')
+            . (Join-Path $PWD 'FabricLift.Operations.ps1')
+            function Invoke-FabricLiftObserve { throw 'Unexpected observation' }
+            function Invoke-FabricLiftBundle { throw 'Unexpected bundle generation' }
+            function Invoke-FabricLiftDeploy { throw 'Unexpected deployment' }
+            foreach ($operation in @('observe', 'bundle', 'deploy')) {
+                try {
+                    $null = Invoke-FabricLiftRequest ([pscustomobject]@{ operation = $operation; overwrite = 'force' })
+                    throw 'Expected non-dedicated overwrite rejection'
+                } catch [InvalidOperationException] {
+                    if ($_.Exception.Message -cne 'Overwrite requires a dedicated fresh request and a valid policy.') { throw }
+                }
+            }
+            [Console]::Out.Write('REJECTED')
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual("REJECTED", result.Stdout);
+    }
+
+    [TestMethod]
+    public void FreeLoopbackPortReturnsActualConnectionRefusalWithinProbeBudget()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var endpoint = listener.LocalEndpoint.ToString();
+        listener.Stop();
+        var result = harness.RunIsolatedScript(
+            $$"""
+            $ErrorActionPreference = 'Stop'
+            . (Join-Path $PWD 'FabricLift.Common.ps1')
+            . (Join-Path $PWD 'FabricLift.Operations.ps1')
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $listening = Test-FabricLiftClientListener '{{endpoint}}'
+            [Console]::Out.Write((ConvertTo-Json -Compress @{
+                listening = $listening; elapsedMs = $watch.ElapsedMilliseconds
+            }))
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        using var doc = JsonDocument.Parse(result.Stdout);
+        Assert.IsFalse(doc.RootElement.GetProperty("listening").GetBoolean());
+        var elapsed = doc.RootElement.GetProperty("elapsedMs").GetInt64();
+        Assert.IsTrue(elapsed is > 0 and < 9000, $"Loopback refusal elapsed {elapsed} ms.");
+    }
+
+    [TestMethod]
+    public void DefaultMaxDeadlineClampsBeforeConvertingAndExpiredDeadlineNeverConnects()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = harness.RunIsolatedScript(
+            """
+            $ErrorActionPreference = 'Stop'
+            . (Join-Path $PWD 'FabricLift.Common.ps1')
+            function Import-FabricLiftServiceFabricModule { }
+            $script:timeouts = @()
+            function Connect-ServiceFabricCluster {
+                param($ConnectionEndpoint, $ConnectionInitializationTimeoutInSec, $TimeoutSec, $ErrorAction)
+                $script:timeouts += "$ConnectionInitializationTimeoutInSec/$TimeoutSec"
+            }
+            . Connect-FabricLiftCluster '127.0.0.1:19000'
+            try {
+                . Connect-FabricLiftCluster '127.0.0.1:19000' -Deadline ([DateTime]::UtcNow.AddSeconds(-1))
+                throw 'Expected expired deadline to reject'
+            } catch [InvalidOperationException] {
+                if ($_.Exception.Message -cne 'The operation reached its deadline.') { throw }
+            }
+            [Console]::Out.Write(($script:timeouts -join ','))
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual("15/15", result.Stdout);
+    }
+
+    [TestMethod]
+    public void FreshReadinessRequiresConsecutiveHealthySamplesAcrossTransientUosErrors()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = harness.RunIsolatedScript(
+            """
+            $ErrorActionPreference = 'Stop'
+            . (Join-Path $PWD 'FabricLift.Common.ps1')
+            $states = @('Unknown', 'Ok', 'Error', 'Ok', 'Ok')
+            $script:reads = 0
+            function Start-Sleep { param($Milliseconds) }
+            function Get-FabricLiftObservation {
+                param($Endpoint, $OnlyApplicationName, $ExpectedManifestSha256, $Deadline, $WorkRoot,
+                    $OwnedDeployments, [switch]$ClusterOnly)
+                if (-not $ClusterOnly -or $script:reads -ge $states.Count) { throw 'Unexpected sample' }
+                $uos = $states[$script:reads]
+                $script:reads++
+                [pscustomobject]@{ health = 'Ok'; uosHealth = $uos;
+                    nodes = @([pscustomobject]@{ health = 'Ok'; status = 'Up' }); applications = @() }
+            }
+            $ready = Wait-FabricLiftObservationReady '127.0.0.1:19000' -ConsecutiveReady 2 -ClusterOnly -TimeoutSeconds 2
+            [Console]::Out.Write("$($ready.uosHealth):$script:reads")
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual("Ok:5", result.Stdout);
     }
 
     [TestMethod]

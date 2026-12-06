@@ -5,8 +5,14 @@ function New-FabricLiftConfigObject {
         [Parameter(Mandatory = $true)] $Install,
         [Parameter(Mandatory = $true)] $NodeTypes,
         [Parameter(Mandatory = $true)] [string] $DataRoot,
-        [Parameter(Mandatory = $true)] [string] $LogRoot
+        [Parameter(Mandatory = $true)] [string] $LogRoot,
+        [switch] $Dedicated
     )
+    # Pinned standalone ValidateModel caps FabricDataRoot at 80. Use the
+    # same budget for both physical roots in the dedicated layout.
+    if ($Dedicated -and ($DataRoot.Length -gt 80 -or $LogRoot.Length -gt 80)) {
+        throw (New-FabricLiftSafeException 'Dedicated physical data and log roots must be at most 80 characters (47-character bases).')
+    }
     $config = Read-FabricLiftJsonObject $Install.TemplatePath 'SDK template'
     $baseNodeType = $config.properties.nodeTypes[0] | ConvertTo-Json -Depth 30 | ConvertFrom-Json
     $baseNode = $config.nodes[0] | ConvertTo-Json -Depth 30 | ConvertFrom-Json
@@ -218,6 +224,14 @@ function Get-FabricLiftBundlePath {
     return Join-Path $WorkRoot "FabricLiftBundles\$topologyHash"
 }
 
+function Get-FabricLiftGenerationPath {
+    param([string] $WorkRoot, [string] $Generation)
+    if ($Generation -cnotmatch '^[a-f0-9]{32}$') {
+        throw (New-FabricLiftSafeException 'Dedicated generation ID is invalid.')
+    }
+    return Join-Path $WorkRoot "FabricLiftGenerations\$Generation"
+}
+
 function New-FabricLiftBundle {
     param(
         [Parameter(Mandatory = $true)] $Request,
@@ -225,12 +239,22 @@ function New-FabricLiftBundle {
         [Parameter(Mandatory = $true)] [string] $WorkRoot,
         [Parameter(Mandatory = $true)] [string] $DataRoot,
         [Parameter(Mandatory = $true)] [string] $LogRoot,
-        [switch] $ExistingOnly
+        [switch] $ExistingOnly,
+        [string] $Generation,
+        [string] $ConfigJson
     )
     $install = Resolve-FabricLiftSdkInstall
     Assert-FabricLiftWorkOutsideActiveRoots $WorkRoot $install.Runtime
     $topologyHash = Get-FabricLiftTopologyHash $NodeTypes $DataRoot $LogRoot
     $bundlePath = Get-FabricLiftBundlePath $NodeTypes $WorkRoot $DataRoot $LogRoot
+    if ($Generation) {
+        $generationPath = Get-FabricLiftGenerationPath $WorkRoot $Generation
+        Assert-FabricLiftNoReparsePath $generationPath 'generation path'
+        if (Test-Path -LiteralPath $generationPath) {
+            throw (New-FabricLiftSafeException 'Dedicated bundle generation already exists.')
+        }
+        $bundlePath = Join-Path $generationPath 'Bundle'
+    }
     Assert-FabricLiftNoReparsePath $bundlePath 'bundle path'
     $pinPath = Join-Path $bundlePath 'OperatorPin.json'
     $manifestPath = Join-Path $bundlePath 'ClusterManifest.xml'
@@ -263,13 +287,21 @@ function New-FabricLiftBundle {
     }
     $utility = Get-FabricLiftPrivateStandaloneUtility $install
     Assert-FabricLiftNoReparsePath ([IO.Path]::GetTempPath()) 'native manifest generation workspace'
-    [void](New-Item -ItemType Directory -Path $bundlePath -Force)
+    if ($Generation) {
+        $null = @(New-FabricLiftDedicatedDirectory $generationPath)
+        $null = @(New-FabricLiftDedicatedDirectory $bundlePath)
+    } else {
+        [void](New-Item -ItemType Directory -Path $bundlePath -Force)
+    }
 
     $configPath = Join-Path $bundlePath 'ClusterConfig.json'
     $configMetadataPath = Join-Path $bundlePath 'ClusterConfigMetadata.json'
-    $config = New-FabricLiftConfigObject $install $NodeTypes $DataRoot $LogRoot
-    Write-FabricLiftUtf8File $configPath (ConvertTo-FabricLiftJson $config)
+    if (-not $ConfigJson) {
+        $ConfigJson = ConvertTo-FabricLiftJson (New-FabricLiftConfigObject $install $NodeTypes $DataRoot $LogRoot)
+    }
+    Write-FabricLiftUtf8File $configPath $ConfigJson -CreateNew
     $clusterIdHex = (Get-FabricLiftTextHash $topologyHash).Substring(0, 32).ToLowerInvariant()
+    if ($Generation) { $clusterIdHex = $Generation }
     $clusterId = [guid]($clusterIdHex.Substring(0, 8) + '-' +
         $clusterIdHex.Substring(8, 4) + '-' + $clusterIdHex.Substring(12, 4) + '-' +
         $clusterIdHex.Substring(16, 4) + '-' + $clusterIdHex.Substring(20, 12))

@@ -20,8 +20,19 @@ public sealed class ServiceFabricClusterResource : Resource
 
     internal string? ManifestSha256 { get; private set; }
     internal FabricLiftProtocol.Roots? Roots { get; private set; }
+    internal string? DedicatedOverwrite { get; private set; }
     internal List<ServiceFabricNodeResource> Nodes { get; } = [];
     internal List<ServiceFabricApplicationResource> Applications { get; } = [];
+
+    internal void SetDedicatedOverwrite(bool force)
+    {
+        if (Mode != ServiceFabricClusterMode.Fresh)
+        {
+            throw new InvalidOperationException("Call UseDedicatedCluster before Overwrite.");
+        }
+
+        DedicatedOverwrite = force ? "force" : "configuration";
+    }
 
     internal void SelectMode(
         ServiceFabricClusterMode mode,

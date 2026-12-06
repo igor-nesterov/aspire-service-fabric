@@ -142,7 +142,11 @@ public sealed class FabricLiftBundleNotificationTests
         {
             await notifications.WaitForResourceAsync(clusterName, terminalStates, cts.Token);
             notifications.TryGetCurrentState(clusterName, out var clusterEvent);
-            notifications.TryGetCurrentState($"{clusterName}-node-1", out var nodeEvent);
+            var firstNodeName = model
+                .Resources.OfType<ServiceFabricNodeResource>()
+                .Select(resource => resource.Name)
+                .First();
+            notifications.TryGetCurrentState(firstNodeName, out var nodeEvent);
             notifications.TryGetCurrentState("guest", out var appEvent);
             return (clusterEvent, nodeEvent, appEvent);
         }

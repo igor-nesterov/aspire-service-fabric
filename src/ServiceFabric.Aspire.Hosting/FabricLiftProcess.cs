@@ -76,7 +76,10 @@ internal sealed class FabricLiftProcess : IDisposable
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(
-            request.Operation == "observe" ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(15)
+            FabricLiftHostBudget.Estimate(
+                request.Operation,
+                recreate: request.Overwrite is not null
+            )
         );
         var token = deadline.Token;
         var start = new ProcessStartInfo(_powerShell)
@@ -112,9 +115,14 @@ internal sealed class FabricLiftProcess : IDisposable
             ?? throw new InvalidOperationException("Windows PowerShell did not start.");
         try
         {
-            // Draining both pipes concurrently avoids deadlock. Never surface child output as diagnostic text.
+            // Drain both pipes concurrently. Only Fresh has an allowlisted failure record.
             var stdout = process.StandardOutput.ReadToEndAsync(token);
-            var stderr = process.StandardError.BaseStream.CopyToAsync(Stream.Null, token);
+            var freshFailure =
+                request.Operation == "fresh"
+                    ? FabricLiftFreshFailure.ReadAsync(process.StandardError, token)
+                    : null;
+            Task stderr =
+                freshFailure ?? process.StandardError.BaseStream.CopyToAsync(Stream.Null, token);
             await Task.WhenAll(
                     stdout,
                     stderr,
@@ -124,6 +132,22 @@ internal sealed class FabricLiftProcess : IDisposable
                 .ConfigureAwait(false);
             if (process.ExitCode != 0)
             {
+                if (request.Operation == "fresh" && process.ExitCode is 20 or 21)
+                {
+                    throw new FabricLiftLifecycleRefusal(
+                        process.ExitCode == 20
+                            ? "Cluster ownership could not be verified; the existing cluster was not changed."
+                            : "Cluster configuration mismatch. No changes were made; opt into Overwrite() to recreate an owned cluster."
+                    );
+                }
+                if (
+                    process.ExitCode == 1
+                    && freshFailure is not null
+                    && await freshFailure.ConfigureAwait(false) is { } failure
+                )
+                {
+                    throw failure;
+                }
                 throw new InvalidOperationException(
                     "Windows PowerShell reported a FabricLift failure."
                 );

@@ -517,6 +517,7 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
     {
         using var harness = new FabricLiftOfflineScriptHarness();
         var (work, data, log) = harness.CreateIsolatedRoots("fresh-idempotent");
+        Directory.CreateDirectory(Path.GetDirectoryName(work)!);
         var junctionTarget = Path.Combine(harness.RootDirectory, "reparse-target");
         var junctionData = harness.CreateDirectoryJunction("junction-data", junctionTarget);
         var junctionLog = harness.CreateDirectoryJunction("junction-log", junctionTarget);
@@ -583,9 +584,18 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
                     $script:MockUdpPorts | ForEach-Object { [pscustomobject]@{ LocalAddress = '0.0.0.0'; LocalPort = $_ } }
                 }
 
-                $origSystemRoot = $env:SystemRoot
+                $readRanges = ${function:Get-FabricLiftHostPortRanges}
+                function Get-FabricLiftHostPortRanges {
+                    # Redirect only the executable lookup; the hosted CLR still needs its real SystemRoot.
+                    function Join-Path([string] $Path, [string] $ChildPath) {
+                        if ($Path -cne $env:SystemRoot -or $ChildPath -cne 'System32\netsh.exe') {
+                            return Microsoft.PowerShell.Management\Join-Path -Path $Path -ChildPath $ChildPath
+                        }
+                        return $fakeNetsh
+                    }
+                    & $readRanges
+                }
                 try {
-                    $env:SystemRoot = $fakeWin
                     $env:FABRICLIFT_FAKE_NETSH_MODE = 'clean'
                     Assert-FabricLiftFreshPorts @([pscustomobject]@{ name = 'NodeType0'; count = 1 })
 
@@ -619,7 +629,6 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
                     }
                     $script:MockUdpPorts = @()
                 } finally {
-                    $env:SystemRoot = $origSystemRoot
                     Remove-Item Env:\FABRICLIFT_FAKE_NETSH_MODE -ErrorAction SilentlyContinue
                 }
 
@@ -630,16 +639,37 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
                 $script:ConfigureCount = 0
                 $script:StartCount = 0
                 $script:UosHealth = 'Ok'
-                $mockPin = ('A' * 64)
+                $mockPin = Get-FabricLiftTextHash '<ClusterManifest />'
+                $script:state = $null
 
                 function Assert-FabricLiftAdministrator { }
+                function Get-FabricLiftDedicatedSecurityDescriptor {
+                    [Security.AccessControl.RawSecurityDescriptor]::new('O:BAG:BAD:(A;;FA;;;SY)(A;;FA;;;BA)')
+                }
                 function Open-FabricLiftHostMutex { $null }
                 function Close-FabricLiftHostMutex { param($Mutex) }
                 function Import-FabricLiftServiceFabricModule { }
+                function Get-FabricLiftDedicatedState {
+                    if ($script:state) { ConvertFrom-Json -InputObject $script:state }
+                }
+                function Set-FabricLiftDedicatedState {
+                    param($Record)
+                    $script:state = ConvertTo-FabricLiftJson $Record
+                }
+                function Resolve-FabricLiftSdkInstall { [pscustomobject]@{ CodePath = $PWD.Path } }
+                function New-FabricLiftConfigObject {
+                    param($Install, $NodeTypes, $DataRoot, $LogRoot)
+                    [pscustomobject]@{ nodes = 1 }
+                }
                 function Get-FabricLiftHostPortRanges { }
                 function Test-FabricLiftClientListener { param($Endpoint) $false }
                 function Get-Process { param($Name, $ErrorAction) @() }
-                function Get-ServiceFabricNodeConfiguration { param($TimeoutSec, $ErrorAction) }
+                function Get-ServiceFabricNodeConfiguration {
+                    param($TimeoutSec, $ErrorAction)
+                    if ($script:regDataRoot -cne '') {
+                        [IO.File]::ReadAllText((Join-Path $script:regDataRoot 'clusterManifest.xml'))
+                    }
+                }
                 function Get-Service {
                     param($Name, $ErrorAction)
                     $svc = [pscustomobject]@{ Status = $script:serviceStatus }
@@ -656,17 +686,16 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
                     [pscustomobject]@{ FabricVersion = '11.3.365.1' }
                 }
                 function New-FabricLiftBundle {
-                    param($Request, $NodeTypes, $WorkRoot, $DataRoot, $LogRoot, [switch]$ExistingOnly)
-                    $bundleDir = Get-FabricLiftBundlePath $NodeTypes $WorkRoot $DataRoot $LogRoot
+                    param($Request, $NodeTypes, $WorkRoot, $DataRoot, $LogRoot, $Generation, $ConfigJson)
+                    $bundleDir = Join-Path (Get-FabricLiftGenerationPath $WorkRoot $Generation) 'Bundle'
                     $mPath = Join-Path $bundleDir 'ClusterManifest.xml'
                     $cPath = Join-Path $bundleDir 'ClusterConfig.json'
                     $mdPath = Join-Path $bundleDir 'ClusterConfigMetadata.json'
-                    if (-not $ExistingOnly) {
-                        New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
-                        Write-FabricLiftUtf8File $mPath '<ClusterManifest />'
-                        Write-FabricLiftUtf8File $cPath '{"nodes":1}'
-                        Write-FabricLiftUtf8File $mdPath '{"meta":1}'
-                    }
+                    New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+                    Write-FabricLiftUtf8File $mPath '<ClusterManifest />'
+                    Write-FabricLiftUtf8File $cPath $ConfigJson
+                    Write-FabricLiftUtf8File $mdPath '{"meta":1}'
+                    Write-FabricLiftUtf8File (Join-Path $bundleDir 'OperatorPin.json') '{}'
                     [pscustomobject]@{
                         BundlePath = $bundleDir
                         Pin = [pscustomobject]@{
@@ -767,7 +796,7 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
                 }
                 $script:UosHealth = 'Ok'
 
-                $configPath = Join-Path '{{data}}' 'ClusterConfig.json'
+                $configPath = Join-Path $script:regDataRoot 'ClusterConfig.json'
                 $origConfig = [IO.File]::ReadAllText($configPath)
                 [IO.File]::WriteAllText($configPath, '{"nodes":99}')
                 $tamperedBootstrapError = ''
@@ -778,7 +807,7 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
                 }
                 [IO.File]::WriteAllText($configPath, $origConfig)
 
-                $ownershipPath = Join-Path '{{data}}' 'FabricLiftFreshOwnership.json'
+                $ownershipPath = Join-Path $script:regDataRoot 'FabricLiftFreshOwnership.json'
                 $ownedObj = Read-FabricLiftJsonObject $ownershipPath 'Fresh ownership'
                 $ownedObj.configSha256 = ('F' * 64)
                 Write-FabricLiftUtf8File $ownershipPath (ConvertTo-FabricLiftJson $ownedObj)
@@ -805,7 +834,7 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
                 } -Compress))
                 """;
 
-            var result = harness.RunIsolatedScript(script);
+            var result = harness.RunIsolatedScript(script, mockDedicatedHost: true);
             Assert.AreEqual(0, result.ExitCode, result.Stderr);
             using var doc = JsonDocument.Parse(result.Stdout);
             Assert.AreEqual(
@@ -926,6 +955,9 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
                 $secondPartitionId = [guid]'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
                 $script:SecondPartitionConverged = $false
 
+                # No dedicated generation exists on the simulated host.
+                function Get-FabricLiftDedicatedState { }
+                function Set-FabricLiftDedicatedState { throw 'Must not write machine state' }
                 function Resolve-FabricLiftSdkInstall { [pscustomobject]@{ CodePath = $script:fixtureCodePath } }
                 function Get-FabricLiftProvisionedManifestHash {
                     param([xml]$Manifest, [string]$TypeName, [string]$CodePath)
@@ -1154,7 +1186,7 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
                 } -Compress))
                 """;
 
-            var result = harness.RunIsolatedScript(script);
+            var result = harness.RunIsolatedScript(script, mockDedicatedHost: true);
             Assert.AreEqual(0, result.ExitCode, result.Stderr);
             using var doc = JsonDocument.Parse(result.Stdout);
             Assert.AreEqual(

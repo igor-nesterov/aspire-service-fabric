@@ -1,4 +1,5 @@
 Set-StrictMode -Version 2.0
+. (Join-Path $PSScriptRoot 'FabricLift.Dedicated.ps1')
 
 function Resolve-FabricLiftOperationRoots {
     param($Request)
@@ -23,20 +24,6 @@ function Resolve-FabricLiftApplicationName {
 function Get-FabricLiftFreshIntentPath {
     param([string] $BundlePath)
     return Join-Path $BundlePath 'FreshProvisionIntent.json'
-}
-
-function New-FabricLiftFreshOwnership {
-    param($Bundle, $NodeTypes, [string] $Endpoint, [string] $DataRoot, [string] $LogRoot)
-    [pscustomobject][ordered]@{
-        schemaVersion = 1
-        endpoint = $Endpoint
-        manifestSha256 = $Bundle.Pin.manifestSha256
-        topologySha256 = Get-FabricLiftTopologyHash $NodeTypes $DataRoot $LogRoot
-        configSha256 = $Bundle.Pin.configSha256
-        metadataSha256 = $Bundle.Pin.metadataSha256
-        dataRoot = $DataRoot
-        logRoot = $LogRoot
-    }
 }
 
 function Assert-FabricLiftFreshBootstrap {
@@ -70,10 +57,10 @@ function Test-FabricLiftPathEmpty {
 }
 
 function Test-FabricLiftConfigured {
-    param($Runtime)
+    param($Runtime, [switch] $NativeOnly, [xml] $ExpectedNativeManifest)
     $dataRoot = Get-FabricLiftProperty $Runtime 'FabricDataRoot'
     $hasDataRoot = $null -ne $dataRoot -and $dataRoot -cne ''
-    if ($hasDataRoot) {
+    if ($hasDataRoot -and -not $NativeOnly) {
         $dataRoot = Resolve-FabricLiftLocalPath $dataRoot 'registered FabricDataRoot'
         $manifest = Join-Path $dataRoot 'clusterManifest.xml'
         Assert-FabricLiftNoReparsePath $manifest 'registered manifest'
@@ -86,10 +73,10 @@ function Test-FabricLiftConfigured {
     }
     Import-FabricLiftServiceFabricModule
     try {
-        return @(Get-ServiceFabricNodeConfiguration -TimeoutSec 10 -ErrorAction Stop).Count -gt 0
+        $configuration = @(Get-ServiceFabricNodeConfiguration -TimeoutSec 10 -ErrorAction Stop)
     } catch {
         # Native FabricGetDataRoot can report a missing registration before the cmdlet can emit no objects.
-        if (-not $hasDataRoot) {
+        if (-not $hasDataRoot -or $NativeOnly) {
             for ($errorCause = $_.Exception; $null -ne $errorCause; $errorCause = $errorCause.InnerException) {
                 if ($errorCause -is [System.Fabric.FabricException] -and
                     $errorCause.ErrorCode -eq [System.Fabric.FabricErrorCode]::FabricDataRootNotFound) {
@@ -99,16 +86,31 @@ function Test-FabricLiftConfigured {
         }
         throw
     }
+    # The native cmdlet uses WriteObject(null) when no manifest exists.
+    if ($configuration.Count -eq 0 -or ($configuration.Count -eq 1 -and $null -eq $configuration[0])) {
+        return $false
+    }
+    if ($configuration.Count -ne 1 -or $configuration[0] -isnot [string] -or
+        [string]::IsNullOrWhiteSpace($configuration[0])) {
+        throw (New-FabricLiftSafeException 'Could not establish native node configuration state.')
+    }
+    if ($null -ne $ExpectedNativeManifest -and
+        (Get-FabricLiftXmlHash ([xml] $configuration[0])) -cne (Get-FabricLiftXmlHash $ExpectedNativeManifest)) {
+        throw (New-FabricLiftSafeException 'Native node configuration does not match the pinned generation.')
+    }
+    return $true
 }
 
 function Test-FabricLiftClientListener {
     param([string] $Endpoint)
+    $Endpoint = ConvertTo-FabricLiftEndpoint $Endpoint
     $address, $port = $Endpoint.Split(':')
     $client = New-Object Net.Sockets.TcpClient
     try {
         $pending = $client.BeginConnect([Net.IPAddress]::Parse($address), [int] $port, $null, $null)
         try {
-            if (-not $pending.AsyncWaitHandle.WaitOne(2000)) {
+            # Windows can report an actual loopback refusal after more than two seconds.
+            if (-not $pending.AsyncWaitHandle.WaitOne(8000)) {
                 throw (New-FabricLiftSafeException 'Could not establish that the client port is unoccupied.')
             }
             $client.EndConnect($pending)
@@ -116,36 +118,53 @@ function Test-FabricLiftClientListener {
         } finally {
             $pending.AsyncWaitHandle.Dispose()
         }
-    } catch [Net.Sockets.SocketException] {
-        if ($_.Exception.GetBaseException().SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused) { return $false }
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [Net.Sockets.SocketException] -and
+            $cause.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused) { return $false }
         throw
     } finally {
         $client.Dispose()
     }
 }
 
-function Assert-FabricLiftEmptyDedicatedHost {
-    param([string] $Endpoint, [string] $DataRoot, [string] $LogRoot, $Runtime)
-    $service = Get-Service -Name FabricHostSvc -ErrorAction Stop
-    if ($service.Status -cne 'Stopped') {
-        throw (New-FabricLiftSafeException 'Host is not empty because the Service Fabric host is not stopped.')
-    }
-    if (@(Get-Process -ErrorAction Stop | Where-Object ProcessName -In @('FabricHost', 'Fabric')).Count -ne 0) {
-        throw (New-FabricLiftSafeException 'Host is not empty because Service Fabric processes remain.')
-    }
-    $roots = @($DataRoot, $LogRoot)
-    foreach ($key in @('FabricDataRoot', 'FabricLogRoot')) {
-        $registered = Get-FabricLiftProperty $Runtime $key
-        if ($null -ne $registered -and $registered -cne '') {
-            $roots += Resolve-FabricLiftLocalPath $registered $key
+function Assert-FabricLiftStoppedHost {
+    param([string] $Endpoint, [switch] $SkipClientProbe, $RetiringProcesses)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $service = Get-Service -Name FabricHostSvc -ErrorAction Stop
+        try {
+            if ($service.Status -cne 'Stopped') {
+                throw (New-FabricLiftSafeException 'Host is not empty because the Service Fabric host is not stopped.')
+            }
+        } finally {
+            if ($service -is [IDisposable]) { $service.Dispose() }
         }
-    }
-    foreach ($root in $roots) {
-        if (-not (Test-FabricLiftPathEmpty $root)) {
-            throw (New-FabricLiftSafeException 'Host is not empty because a requested or registered root has content.')
+        $processes = @(Get-Process -ErrorAction Stop | Where-Object ProcessName -In @('FabricHost', 'Fabric'))
+        if (-not $processes.Count) { break }
+        if ($null -eq $RetiringProcesses) {
+            throw (New-FabricLiftSafeException 'Host is not empty because Service Fabric processes remain.')
         }
-    }
-    if (Test-FabricLiftClientListener $Endpoint) {
+        $cache = @{ Processes = @{} }
+        $waiting = $false
+        foreach ($process in $processes) {
+            if (Test-FabricLiftRetiringProcess $process.Id $RetiringProcesses $cache) {
+                $waiting = $true
+                continue
+            }
+            # A pinned process can exit after Get-Process. Only a successful, empty
+            # CIM lookup proves absence; incomplete or changed identity is a refusal.
+            if ($RetiringProcesses.ContainsKey($process.Id) -and $cache.Processes.ContainsKey($process.Id) -and
+                $null -eq $cache.Processes[$process.Id]) { continue }
+            throw (New-FabricLiftSafeException 'Unproven Service Fabric process remains after stop.')
+        }
+        if (-not $waiting) { break }
+        if ($timer.Elapsed.TotalSeconds -ge 30) {
+            throw [TimeoutException]::new('Timed out waiting for pinned Service Fabric processes to exit.')
+        }
+        Start-Sleep -Milliseconds 500
+    } while ($true)
+    if (-not $SkipClientProbe -and (Test-FabricLiftClientListener $Endpoint)) {
         throw (New-FabricLiftSafeException 'Host is not empty because the cluster client port is occupied.')
     }
 }
@@ -166,7 +185,7 @@ function Get-FabricLiftHostPortRanges {
             if ($start -lt 1 -or $count -lt 1 -or $end -gt 65535) {
                 throw (New-FabricLiftSafeException 'Invalid dynamic host port range.')
             }
-            [pscustomobject]@{ Start = $start; End = $end }
+            [pscustomobject]@{ Start = $start; End = $end; Kind = 'dynamic' }
 
             $excluded = @(& $netsh interface $family show excludedportrange "protocol=$protocol")
             $table = $false
@@ -174,12 +193,15 @@ function Get-FabricLiftHostPortRanges {
             foreach ($line in $excluded) {
                 if ($line -match '^\s*-+\s+-+\s*$') { $table = $true; continue }
                 if (-not $table -or $line -match '^\s*(\*.*)?$') { continue }
-                if ($line -notmatch '^\s*(\d{1,5})\s+(\d{1,5})\s*\*?\s*$' -or
+                if ($line -notmatch '^\s*(\d{1,5})\s+(\d{1,5})\s*(\*)?\s*$' -or
                     [int] $Matches[1] -lt 1 -or [int] $Matches[2] -lt [int] $Matches[1] -or
                     [int] $Matches[2] -gt 65535) {
                     throw (New-FabricLiftSafeException 'Invalid excluded host port range.')
                 }
-                [pscustomobject]@{ Start = [int] $Matches[1]; End = [int] $Matches[2] }
+                [pscustomobject]@{
+                    Start = [int] $Matches[1]; End = [int] $Matches[2]; Kind = 'excluded'
+                    Protocol = $protocol; Family = $family; Administered = $Matches.ContainsKey(3)
+                }
             }
             if (-not $table) { throw (New-FabricLiftSafeException 'Could not read the excluded host port range table.') }
         }
@@ -187,7 +209,7 @@ function Get-FabricLiftHostPortRanges {
 }
 
 function Assert-FabricLiftFreshPorts {
-    param($NodeTypes)
+    param($NodeTypes, $Previous, $CaptureRetiring, $Retiring)
     $selected = New-Object 'Collections.Generic.HashSet[int]'
     foreach ($type in (New-FabricLiftExpectedTopology $NodeTypes).Types) {
         foreach ($port in @($type.client, $type.lease, $type.cluster, $type.gateway) + @($type.appStart..$type.appEnd)) {
@@ -196,22 +218,112 @@ function Assert-FabricLiftFreshPorts {
     }
     # Include bound non-listeners as well as listeners and address-specific sockets.
     # A host-wide reservation is conservative for native endpoints that may bind wildcard.
-    foreach ($socket in @(Get-NetTCPConnection -ErrorAction Stop) + @(Get-NetUDPEndpoint -ErrorAction Stop)) {
-        $address = $null
-        $port = 0
-        if (-not [Net.IPAddress]::TryParse([string] $socket.LocalAddress, [ref] $address) -or
-            -not [int]::TryParse([string] $socket.LocalPort, [ref] $port) -or $port -lt 0 -or $port -gt 65535) {
-            throw (New-FabricLiftSafeException 'Could not inspect a host-bound socket.')
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $waiting = $false
+        $socketProof = @{ Processes = @{}; Sockets = @(Get-FabricLiftHostSockets); EventStoreListeners = @{} }
+        foreach ($socket in $socketProof.Sockets) {
+            if (-not $selected.Contains($socket.Port)) { continue }
+            $local = "$($socket.Address)|$($socket.Port)"
+            $tuple = "$local|$($socket.Remote)|$($socket.RemotePort)"
+            $pin = "$tuple|$($socket.Owner)|$($socket.Created)"
+            $proven = $false
+            if ($null -ne $Previous) {
+                try {
+                    $proven = Test-FabricLiftPreviousSocket $socket $Previous $socketProof
+                } catch {
+                    # Missing, malformed or changing ownership evidence is a conflict.
+                    Write-Verbose "Socket ownership could not be established: $($_.Exception.Message)"
+                }
+            }
+            if ($proven) {
+                if ($null -ne $CaptureRetiring) {
+                    if ($socket.Owner -gt 4) {
+                        Add-FabricLiftRetiringProcess (Get-FabricLiftSocketProcess $socket.Owner $socketProof) $CaptureRetiring.Processes
+                    }
+                    $registrations = @(if ($socket.Owner -eq 4) {
+                        $socketProof.Http | Where-Object Port -EQ $socket.Port
+                    })
+                    foreach ($registration in $registrations) {
+                        foreach ($owner in $registration.Owners) {
+                            Add-FabricLiftRetiringProcess (Get-FabricLiftSocketProcess $owner $socketProof) $CaptureRetiring.Processes
+                        }
+                    }
+                    $CaptureRetiring.Sockets.Add($pin, $registrations)
+                    if ($socket.State -eq 'Listen' -and -not $registrations.Count) {
+                        [void] $CaptureRetiring.DrainListeners.Add($local)
+                    }
+                    if ($socket.Remote -and $socket.RemotePort -and $socket.State -in @(
+                        'Established', 'FinWait1', 'FinWait2', 'CloseWait', 'Closing', 'LastAck')) {
+                        $CaptureRetiring.Drain.Add($tuple, $socket.Created)
+                    }
+                }
+                continue
+            }
+            if ($null -ne $Retiring -and $socket.Protocol -ceq 'tcp' -and $null -ne $socket.Owner) {
+                if ($socket.Owner -eq 0 -and $socket.State -eq 'TimeWait' -and $socket.Remote -and
+                    [Net.IPAddress]::IsLoopback([Net.IPAddress]::Parse($socket.Address)) -and
+                    [Net.IPAddress]::IsLoopback([Net.IPAddress]::Parse($socket.Remote))) {
+                    # Native readiness may open a new connection during stop. An unstamped
+                    # TIME_WAIT row on the exact pinned listener can only delay removal.
+                    $unstamped = $socket.Created -ceq ''
+                    if (($unstamped -and $Retiring.DrainListeners.Contains($local)) -or
+                        ($Retiring.Drain.ContainsKey($tuple) -and ($unstamped -or $socket.Created -ceq $Retiring.Drain[$tuple]))) {
+                        $waiting = $true
+                        continue
+                    }
+                }
+                if ($Retiring.Sockets.ContainsKey($pin)) {
+                    if ($socket.Owner -gt 4 -and (Test-FabricLiftRetiringProcess $socket.Owner $Retiring.Processes $socketProof)) {
+                        $waiting = $true
+                        continue
+                    }
+                    if ($socket.Owner -eq 4) {
+                        if (-not $socketProof.ContainsKey('Http')) { $socketProof.Http = @(Get-FabricLiftHttpRegistrations) }
+                        $registrations = @($socketProof.Http | Where-Object Port -EQ $socket.Port)
+                        $priorRegistrations = $Retiring.Sockets[$pin]
+                        # An unchanged kernel lease pin without HTTP queues is not an
+                        # EventStore listener and cannot exempt a port reservation.
+                        if (-not $priorRegistrations.Count -and -not $registrations.Count) {
+                            $waiting = $true
+                            continue
+                        }
+                        if ($priorRegistrations.Count -and (-not $registrations.Count -or
+                            (ConvertTo-FabricLiftJson $registrations) -ceq (ConvertTo-FabricLiftJson $priorRegistrations))) {
+                            if ($registrations.Count -and
+                                -not (Test-FabricLiftRetiringProcess $registrations[0].Owners[0] $Retiring.Processes $socketProof)) {
+                                throw (New-FabricLiftSafeException "Fresh allocation conflicts with host-bound port $($socket.Port).")
+                            }
+                            $family = if ($socket.Address.Contains(':')) { 'ipv6' } else { 'ipv4' }
+                            $socketProof.EventStoreListeners["${family}:$($socket.Port)"] = $true
+                            if ($socket.Address -ceq '::') { $socketProof.EventStoreListeners["ipv4:$($socket.Port)"] = $true }
+                            $waiting = $true
+                            continue
+                        }
+                    }
+                }
+            }
+            throw (New-FabricLiftSafeException "Fresh allocation conflicts with host-bound port $($socket.Port).")
         }
-        if ($selected.Contains($port)) { throw (New-FabricLiftSafeException "Fresh allocation conflicts with host-bound port $port.") }
-    }
-    foreach ($range in @(Get-FabricLiftHostPortRanges)) {
-        for ($port = $range.Start; $port -le $range.End; $port++) {
-            if ($selected.Contains($port)) {
+        foreach ($range in @(Get-FabricLiftHostPortRanges)) {
+            foreach ($port in $selected) {
+                if ($port -lt $range.Start -or $port -gt $range.End) { continue }
+                if (($null -ne $Previous -or $null -ne $Retiring) -and (Get-FabricLiftProperty $range 'Kind') -ceq 'excluded' -and
+                    -not $range.Administered -and $range.Start -eq $range.End -and $range.Protocol -ceq 'tcp' -and
+                    $socketProof.EventStoreListeners.ContainsKey("$($range.Family):$port")) {
+                    $key = "$($range.Family):$port"
+                    if ($null -ne $CaptureRetiring) { $CaptureRetiring.Exclusions[$key] = $true }
+                    if ($null -eq $Retiring -or $Retiring.Exclusions.ContainsKey($key)) { continue }
+                }
                 throw (New-FabricLiftSafeException "Fresh allocation conflicts with reserved host port $port.")
             }
         }
-    }
+        if (-not $waiting) { return }
+        if ($timer.Elapsed.TotalSeconds -ge 240) {
+            throw [TimeoutException]::new('Timed out waiting for retired generation TCP sockets to drain.')
+        }
+        Start-Sleep -Milliseconds 500
+    } while ($true)
 }
 
 function Install-FabricLiftBootstrapFiles {
@@ -291,86 +403,6 @@ function Invoke-FabricLiftBundle {
     }
 }
 
-function Invoke-FabricLiftFresh {
-    param($Request)
-    $roots = Resolve-FabricLiftOperationRoots $Request
-    $endpoint = ConvertTo-FabricLiftEndpoint (Get-FabricLiftProperty $Request 'endpoint') -RequireDefault
-    $nodeTypes = @(ConvertTo-FabricLiftNodeTypes (Get-FabricLiftProperty $Request 'nodeTypes'))
-    Assert-FabricLiftAdministrator
-    $mutex = Open-FabricLiftHostMutex
-    try {
-        foreach ($path in @($roots.WorkRoot, $roots.DataRoot, $roots.LogRoot)) {
-            Assert-FabricLiftNoReparsePath $path 'fresh workspace'
-        }
-        $runtime = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Service Fabric' -ErrorAction Stop
-        $ownershipPath = Join-Path $roots.DataRoot 'FabricLiftFreshOwnership.json'
-        if (Test-FabricLiftConfigured $runtime) {
-            $owned = Read-FabricLiftJsonObject $ownershipPath 'Fresh ownership'
-            if ($null -eq $owned) {
-                throw (New-FabricLiftSafeException 'Configured host has no completed fresh ownership marker.')
-            }
-            $bundle = New-FabricLiftBundle $Request $nodeTypes $roots.WorkRoot $roots.DataRoot $roots.LogRoot -ExistingOnly
-            $expected = New-FabricLiftFreshOwnership $bundle $nodeTypes $endpoint $roots.DataRoot $roots.LogRoot
-            foreach ($field in $expected.PSObject.Properties) {
-                if ((Get-FabricLiftProperty $owned $field.Name) -cne $field.Value) {
-                    throw (New-FabricLiftSafeException 'Fresh ownership marker does not match the operator pin.')
-                }
-            }
-            $null = Assert-FabricLiftActiveManifest $endpoint $expected.manifestSha256 `
-                $nodeTypes $roots.DataRoot $roots.LogRoot -WorkRoot $roots.WorkRoot -SkipSdkValidation -SkipConnect
-            Assert-FabricLiftFreshBootstrap $expected
-            $observation = Get-FabricLiftObservation $endpoint -ExpectedManifestSha256 $expected.manifestSha256
-            Assert-FabricLiftObservationTopology $observation $nodeTypes $expected.manifestSha256
-            if (-not (Test-FabricLiftObservationReady $observation)) {
-                throw (New-FabricLiftSafeException 'Owned fresh cluster is not healthy; recovery is not supported.')
-            }
-            $observation.bundlePath = $bundle.BundlePath
-            return $observation
-        }
-
-        $bundlePath = Get-FabricLiftBundlePath $nodeTypes $roots.WorkRoot $roots.DataRoot $roots.LogRoot
-        $intentPath = Get-FabricLiftFreshIntentPath $bundlePath
-        if ($null -ne (Read-FabricLiftJsonObject $intentPath 'Fresh provision intent')) {
-            throw (New-FabricLiftSafeException 'Interrupted fresh provisioning is not recoverable.')
-        }
-        Assert-FabricLiftEmptyDedicatedHost $endpoint $roots.DataRoot $roots.LogRoot $runtime
-        Assert-FabricLiftFreshPorts $nodeTypes
-        $bundle = New-FabricLiftBundle $Request $nodeTypes $roots.WorkRoot $roots.DataRoot $roots.LogRoot
-        $ownership = New-FabricLiftFreshOwnership $bundle $nodeTypes $endpoint $roots.DataRoot $roots.LogRoot
-
-        # Bundle generation can take time. Recheck host state before the irreversible call.
-        $runtime = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Service Fabric' -ErrorAction Stop
-        if (Test-FabricLiftConfigured $runtime) {
-            throw (New-FabricLiftSafeException 'Host became configured during fresh preflight.')
-        }
-        Assert-FabricLiftEmptyDedicatedHost $endpoint $roots.DataRoot $roots.LogRoot $runtime
-        Assert-FabricLiftFreshPorts $nodeTypes
-        Write-FabricLiftUtf8File $intentPath (ConvertTo-FabricLiftJson $ownership) -CreateNew
-        $manifestPath = Join-Path $bundle.BundlePath 'ClusterManifest.xml'
-        $null = New-ServiceFabricNodeConfiguration -ClusterManifestPath $manifestPath `
-            -FabricDataRoot $roots.DataRoot -FabricLogRoot $roots.LogRoot `
-            -RunFabricHostServiceAsManual -ErrorAction Stop
-
-        $null = Assert-FabricLiftActiveManifest $endpoint $bundle.Pin.manifestSha256 `
-            $nodeTypes $roots.DataRoot $roots.LogRoot -WorkRoot $roots.WorkRoot -SkipConnect -AllowMissingBootstrap
-        Install-FabricLiftBootstrapFiles $bundle $roots.DataRoot
-        $null = Assert-FabricLiftActiveManifest $endpoint $bundle.Pin.manifestSha256 `
-            $nodeTypes $roots.DataRoot $roots.LogRoot -WorkRoot $roots.WorkRoot -SkipConnect
-        Start-FabricLiftHostBounded
-        $observation = Wait-FabricLiftObservationReady $endpoint -ExpectedManifestSha256 $bundle.Pin.manifestSha256 -TimeoutSeconds 600
-        Assert-FabricLiftObservationTopology $observation $nodeTypes $bundle.Pin.manifestSha256
-        $null = Assert-FabricLiftActiveManifest $endpoint $ownership.manifestSha256 `
-            $nodeTypes $roots.DataRoot $roots.LogRoot -WorkRoot $roots.WorkRoot -SkipSdkValidation -SkipConnect
-        Assert-FabricLiftFreshBootstrap $ownership
-        # A work-root intent can never authorize adoption or recovery.
-        Write-FabricLiftUtf8File $ownershipPath (ConvertTo-FabricLiftJson $ownership) -CreateNew
-        $observation.bundlePath = $bundle.BundlePath
-        return $observation
-    } finally {
-        Close-FabricLiftHostMutex $mutex
-    }
-}
-
 function ConvertTo-FabricLiftApplicationParameters {
     param($Value)
     $result = @{}
@@ -398,8 +430,11 @@ function Test-FabricLiftParameterSetEqual {
 }
 
 function Get-FabricLiftDeploymentMarkerPath {
-    param([string] $WorkRoot, [string] $ApplicationName)
+    param([string] $WorkRoot, [string] $ApplicationName, [string] $Generation)
     $hash = Get-FabricLiftTextHash $ApplicationName
+    if ($Generation) {
+        return Join-Path (Get-FabricLiftGenerationPath $WorkRoot $Generation) "Deployments\$hash.json"
+    }
     return Join-Path $WorkRoot "FabricLiftDeployments\$hash.json"
 }
 
@@ -417,20 +452,33 @@ function Get-FabricLiftDeploymentWorkRoot {
 }
 
 function Get-FabricLiftObservedDeployment {
-    param($Application, [string] $WorkRoot, [string] $StoreRoot, [string] $Pin, [string] $Id, [DateTime] $Deadline)
+    param($Application, [string] $WorkRoot, [string] $StoreRoot, [string] $Pin, [string] $Id, [DateTime] $Deadline,
+        [string] $Generation)
     $name = [string] $Application.ApplicationName
-    $marker = Read-FabricLiftJsonObject (Get-FabricLiftDeploymentMarkerPath $WorkRoot $name) 'Deployment marker'
+    $marker = if ($Generation) {
+        $state = Get-FabricLiftDedicatedState
+        if ($null -eq $state -or $state.phase -cne 'completed' -or $state.generation -cne $Generation -or
+            $state.workRoot -cne $WorkRoot -or $state.manifestSha256 -cne $Pin) { return }
+        Get-FabricLiftDedicatedDeployment $state $name
+    } else {
+        Read-FabricLiftJsonObject (Get-FabricLiftDeploymentMarkerPath $WorkRoot $name) 'Deployment marker'
+    }
     if ($null -eq $marker -or $marker.schemaVersion -ne 3 -or $marker.completed -isnot [bool] -or
         -not $marker.completed -or $marker.imagePath -cne "FabricLift/$Id" -or $marker.manifestSha256 -cne $Pin -or
         $marker.applicationName -cne $name -or $marker.applicationType -cne $Application.ApplicationTypeName -or
         $marker.applicationTypeVersion -cne $Application.ApplicationTypeVersion) {
         return $null
     }
-    $nativeId = Get-FabricLiftNativeApplicationId $StoreRoot $name $marker.applicationType $marker.applicationTypeVersion
-    if ($nativeId -cne $marker.nativeApplicationId) { return $null }
+    $instance = Get-FabricLiftNativeApplicationId $StoreRoot $name $marker.applicationType `
+        $marker.applicationTypeVersion -WithFileIdentity:([bool] $Generation)
+    if ($Generation) {
+        if ($instance.NativeId -cne $marker.nativeApplicationId -or $instance.FileId -cne $marker.nativeInstanceFileId) { return }
+    } elseif ($instance -cne $marker.nativeApplicationId) { return }
     [xml] $manifest = Get-ServiceFabricApplicationManifest -ApplicationTypeName $marker.applicationType `
-        -ApplicationTypeVersion $marker.applicationTypeVersion -TimeoutSec (Get-FabricLiftRemainingTimeout $Deadline)
+        -ApplicationTypeVersion $marker.applicationTypeVersion -TimeoutSec (Get-FabricLiftRemainingTimeout $Deadline) -ErrorAction Stop
     if ((Get-FabricLiftXmlHash $manifest) -cne $marker.applicationManifestSha256) { return $null }
+    if ($Generation -and (Get-FabricLiftNativeRegistrationId $StoreRoot $marker.applicationType `
+            $marker.applicationTypeVersion $marker.applicationManifestSha256) -cne $marker.nativeRegistrationId) { return }
     $actual = Get-FabricLiftManifestDefaults $manifest
     $overrides = ConvertTo-FabricLiftApplicationParameters $Application.ApplicationParameters
     foreach ($key in $overrides.Keys) { $actual[$key] = $overrides[$key] }
@@ -449,7 +497,7 @@ function Get-FabricLiftObservedDeployment {
 }
 
 function Get-FabricLiftNativeApplicationId {
-    param([string] $StoreRoot, [string] $Name, [string] $TypeName, [string] $TypeVersion)
+    param([string] $StoreRoot, [string] $Name, [string] $TypeName, [string] $TypeVersion, [switch] $WithFileIdentity)
     # Pinned StoreLayoutSpecification.GetApplicationInstanceFile uses this layout.
     # The query cmdlet exposes the name URI but not the native incarnation ID.
     $appsRoot = Join-Path $StoreRoot "Store\$TypeName\apps"
@@ -467,7 +515,15 @@ function Get-FabricLiftNativeApplicationId {
             $instance.GetAttribute('ApplicationId') -cne $directory.Name) {
             throw (New-FabricLiftSafeException 'Application instance identity differs from the requested application.')
         }
-        $directory.Name
+        if ($WithFileIdentity) {
+            $versions = @(Get-ChildItem -LiteralPath $directory.FullName -Force -Filter 'ApplicationInstance.*.xml' -ErrorAction Stop)
+            if ($versions.Count -ne 1 -or $versions[0].Name -cne 'ApplicationInstance.1.xml') {
+                throw (New-FabricLiftSafeException 'Dedicated application instance version changed.')
+            }
+            [pscustomobject]@{ NativeId = $directory.Name; FileId = Get-FabricLiftNativeStoreFileId $StoreRoot $instancePath }
+        } else {
+            $directory.Name
+        }
     })
     if ($ids.Count -ne 1) {
         throw (New-FabricLiftSafeException 'Could not verify a unique native application instance ID.')
@@ -625,8 +681,15 @@ function Invoke-FabricLiftDeploy {
     $install = Resolve-FabricLiftSdkInstall
     $mutex = Open-FabricLiftHostMutex
     try {
+        $generation = Get-FabricLiftProperty $Request 'generationId'
+        $deploymentRoot = Get-FabricLiftDeploymentGenerationRoot $Request $roots $pin
+        $dedicated = if ($generation) { Get-FabricLiftDedicatedState }
         $active = @{ Endpoint = $endpoint; ExpectedManifestSha256 = $pin; NodeTypes = $nodeTypes
             DataRoot = $roots.DataRoot; LogRoot = $roots.LogRoot; WorkRoot = $roots.WorkRoot; Deadline = $deadline }
+        if ($null -ne $dedicated) {
+            $active.DataRoot = $dedicated.dataRoot
+            $active.LogRoot = $dedicated.logRoot
+        }
         $null = Assert-FabricLiftActiveManifest @active
         $expanded = Expand-FabricLiftApplicationPackage $packageSource $roots.WorkRoot
         . Connect-FabricLiftCluster $endpoint -Deadline $deadline
@@ -649,9 +712,13 @@ function Invoke-FabricLiftDeploy {
         Assert-FabricLiftObservationTopology $ready $nodeTypes $pin
         $existingApps = @(Get-ServiceFabricApplication -ApplicationName $applicationName `
             -TimeoutSec (Get-FabricLiftRemainingTimeout $deadline))
-        $markerPath = Get-FabricLiftDeploymentMarkerPath $roots.WorkRoot $applicationName
+        $markerPath = Get-FabricLiftDeploymentMarkerPath $roots.WorkRoot $applicationName $generation
         Assert-FabricLiftNoReparsePath $markerPath 'deployment marker path'
-        $marker = Read-FabricLiftJsonObject $markerPath 'Deployment marker'
+        $marker = if ($null -ne $dedicated) {
+            Get-FabricLiftDedicatedDeployment $dedicated $applicationName
+        } else {
+            Read-FabricLiftJsonObject $markerPath 'Deployment marker'
+        }
         $id = [guid]::NewGuid().ToString('N')
         $intent = [pscustomobject][ordered]@{
             schemaVersion = 3
@@ -701,7 +768,7 @@ function Invoke-FabricLiftDeploy {
                 throw (New-FabricLiftSafeException 'An application or type registration already exists without ownership proof.')
             }
             $imageName = $intent.imagePath
-            $stage = Join-Path $roots.WorkRoot "FabricLiftDeployments\stage-$id"
+            $stage = Join-Path $deploymentRoot "FabricLiftDeployments\stage-$id"
             if (Test-FabricLiftPathContains $expanded.Path $stage) {
                 throw (New-FabricLiftSafeException 'Deployment staging cannot be inside the source package.')
             }
@@ -728,34 +795,68 @@ function Invoke-FabricLiftDeploy {
                 -ApplicationPackageCleanupPolicy Manual -TimeoutSec (Get-FabricLiftRemainingTimeout $deadline 480) -ErrorAction Stop
         }
 
+        $identityCheck = @{}
         $null = Assert-FabricLiftActiveManifest @active -ImageStoreAction {
             param($storeRoot)
             Assert-FabricLiftRegisteredPackage $storeRoot $imageName $expanded.Path $treeHash $identity $deadline $applicationManifestHash
+            if ($null -ne $dedicated) {
+                $identityCheck.RegistrationId = Get-FabricLiftNativeRegistrationId $storeRoot $identity.TypeName `
+                    $identity.TypeVersion $applicationManifestHash
+                if ($null -ne $marker -and $marker.nativeRegistrationId -cne $identityCheck.RegistrationId) {
+                    throw (New-FabricLiftSafeException 'The native registration differs from the deployment receipt.')
+                }
+            }
         }
         if ($null -eq $marker) {
             $null = New-ServiceFabricApplication -ApplicationName $applicationName -ApplicationTypeName $identity.TypeName `
                 -ApplicationTypeVersion $identity.TypeVersion -ApplicationParameter $parameters `
                 -TimeoutSec (Get-FabricLiftRemainingTimeout ($deadline.AddSeconds(-30)) 120) -ErrorAction Stop
         }
-        $identityCheck = @{}
         $null = Assert-FabricLiftActiveManifest @active -SkipSdkValidation -ImageStoreAction {
             param($storeRoot)
-            $identityCheck.NativeId = Get-FabricLiftNativeApplicationId $storeRoot $applicationName $identity.TypeName $identity.TypeVersion
+            $instance = Get-FabricLiftNativeApplicationId $storeRoot $applicationName $identity.TypeName `
+                $identity.TypeVersion -WithFileIdentity:($null -ne $dedicated)
+            if ($null -ne $dedicated) {
+                $identityCheck.NativeId = $instance.NativeId
+                $identityCheck.InstanceFileId = $instance.FileId
+            } else {
+                $identityCheck.NativeId = $instance
+            }
+            if ($null -ne $dedicated -and $identityCheck.RegistrationId -cne
+                (Get-FabricLiftNativeRegistrationId $storeRoot $identity.TypeName $identity.TypeVersion $applicationManifestHash)) {
+                throw (New-FabricLiftSafeException 'The native registration changed during deployment.')
+            }
         }
         if ($null -eq $marker) {
             $intent.nativeApplicationId = $identityCheck.NativeId
+            if ($null -ne $dedicated) {
+                $intent | Add-Member -NotePropertyMembers @{
+                    nativeRegistrationId = $identityCheck.RegistrationId
+                    nativeInstanceFileId = $identityCheck.InstanceFileId
+                }
+            }
             $intent.completed = $true
             $commitPath = "$markerPath.$id"
             Write-FabricLiftUtf8File $commitPath (ConvertTo-FabricLiftJson $intent) -CreateNew
             [IO.File]::Replace($commitPath, $markerPath, [NullString]::Value)
-        } elseif ($marker.nativeApplicationId -cne $identityCheck.NativeId) {
+            if ($null -ne $dedicated) {
+                $dedicated.deploymentReceipts = @($dedicated.deploymentReceipts) + [pscustomobject]@{
+                    applicationName = $applicationName
+                    id = Assert-FabricLiftProtectedFile $markerPath
+                    sha256 = Get-FabricLiftHash $markerPath
+                }
+                Set-FabricLiftDedicatedState $dedicated
+            }
+        } elseif ($marker.nativeApplicationId -cne $identityCheck.NativeId -or
+            ($null -ne $dedicated -and $marker.nativeInstanceFileId -cne $identityCheck.InstanceFileId)) {
             throw (New-FabricLiftSafeException 'The native application instance differs from the deployment marker.')
         }
         $deploymentId = $imageName.Substring('FabricLift/'.Length)
         $owned = @{}
         $owned[$applicationName] = $deploymentId
         $observation = Wait-FabricLiftObservationReady $endpoint $applicationName `
-            -ExpectedManifestSha256 $pin -Deadline $deadline -RequireApplication -WorkRoot $roots.WorkRoot -OwnedDeployments $owned
+            -ExpectedManifestSha256 $pin -Deadline $deadline -RequireApplication `
+            -WorkRoot $roots.WorkRoot -OwnedDeployments $owned -Generation $generation
         if ($null -ne $observation) {
             try {
                 Assert-FabricLiftObservationTopology $observation $nodeTypes $pin
@@ -800,12 +901,15 @@ function Invoke-FabricLiftObserve {
         $owned[$entry.Name] = $entry.Value
     }
     $roots = Get-FabricLiftDeploymentWorkRoot $Request $pin
-    return Get-FabricLiftObservation $endpoint -ExpectedManifestSha256 $pin -WorkRoot $roots.WorkRoot -OwnedDeployments $owned
+    $null = Get-FabricLiftDeploymentGenerationRoot $Request $roots $pin
+    return Get-FabricLiftObservation $endpoint -ExpectedManifestSha256 $pin -WorkRoot $roots.WorkRoot `
+        -OwnedDeployments $owned -Generation (Get-FabricLiftProperty $Request 'generationId')
 }
 
 function Invoke-FabricLiftRequest {
     param($Request)
     $operation = Get-FabricLiftProperty $Request 'operation'
+    if ($operation -cne 'fresh') { $null = Get-FabricLiftOverwrite $Request }
     switch ($operation) {
         'observe' { return Invoke-FabricLiftObserve $Request }
         'bundle' { return Invoke-FabricLiftBundle $Request }
