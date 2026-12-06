@@ -613,9 +613,9 @@ function Get-FabricLiftProvisionedManifestHash {
 
 function Assert-FabricLiftRegisteredPackage {
     param([string] $StoreRoot, [string] $ImageName, [string] $Source, [string] $TreeHash, $Identity,
-        [DateTime] $Deadline, [string] $ApplicationManifestHash)
+        [DateTime] $Deadline, [string] $ApplicationManifestHash, [string] $ImageTreeHash = $TreeHash)
     $uploaded = Join-Path $StoreRoot $ImageName
-    if ((Get-FabricLiftDirectoryHash $uploaded) -cne $TreeHash -or
+    if ((Get-FabricLiftDirectoryHash $uploaded) -cne $ImageTreeHash -or
         (Get-FabricLiftDirectoryHash $Source) -cne $TreeHash) {
         throw (New-FabricLiftSafeException 'Image store package content differs from the deployment marker.')
     }
@@ -667,6 +667,62 @@ function Assert-FabricLiftRegisteredPackage {
     }
 }
 
+function Resolve-FabricLiftPackageParameters {
+    param($Identity, [hashtable] $Parameters)
+    $resolved = $Identity.Defaults.Clone()
+    foreach ($name in $Parameters.Keys) {
+        if (-not $resolved.ContainsKey($name)) {
+            throw (New-FabricLiftSafeException 'An application parameter is not declared by the package.')
+        }
+        $resolved[$name] = $Parameters[$name]
+    }
+    return $resolved
+}
+
+function Assert-FabricLiftNativePackage {
+    param([string] $Path, [hashtable] $EffectiveParameters)
+    $valid = Test-ServiceFabricApplicationPackage -ApplicationPackagePath $Path -ApplicationParameter $EffectiveParameters
+    if ($valid -isnot [bool] -or -not $valid) {
+        throw (New-FabricLiftSafeException 'Service Fabric application package validation failed.')
+    }
+}
+
+function Invoke-FabricLiftValidatePackage {
+    param($Request)
+    $null = Resolve-FabricLiftApplicationName $Request
+    $parameters = ConvertTo-FabricLiftParameters (Get-FabricLiftProperty $Request 'parameters')
+    $source = Get-FabricLiftProperty $Request 'packagePath'
+    $snapshot = Get-FabricLiftProperty $Request 'snapshotPackage'
+    if ($null -ne $snapshot -and $snapshot -isnot [bool]) {
+        throw (New-FabricLiftSafeException 'snapshotPackage must be a Boolean.')
+    }
+    $copy = if ($snapshot) {
+        Copy-FabricLiftPackageSnapshot $source (Join-Path $PSScriptRoot "validate-$([guid]::NewGuid().ToString('N'))")
+    }
+    if ($null -ne $copy) { $source = $copy.Path }
+    # Pinned deployment reuses the verified archive extraction in this private host directory.
+    $expanded = Expand-FabricLiftApplicationPackage $source $PSScriptRoot
+    if ($null -ne $copy -and $expanded.Hash -cne $copy.Hash) {
+        throw (New-FabricLiftSafeException 'Private package changed before offline validation.')
+    }
+    $identity = Get-FabricLiftApplicationManifestIdentity $expanded.Path
+    $effective = Resolve-FabricLiftPackageParameters $identity $parameters
+    $install = Resolve-FabricLiftSdkInstall
+    $modulePath = Join-Path $install.CodePath 'ServiceFabric.psd1'
+    Assert-FabricLiftNoReparsePath $modulePath 'Service Fabric module'
+    Import-Module -Name $modulePath -Force
+    Assert-FabricLiftNativePackage $expanded.Path $effective
+    Assert-FabricLiftPackageUnchanged $expanded
+    [pscustomobject]@{
+        packageSha256 = $expanded.Hash
+        packageTreeSha256 = $expanded.TreeHash
+        packageTypeName = $identity.TypeName
+        packageTypeVersion = $identity.TypeVersion
+        # Windows PowerShell serializes an empty branch as {}, not JSON null.
+        packagePath = if ($null -ne $copy) { $copy.Path } else { $null }
+    }
+}
+
 function Invoke-FabricLiftDeploy {
     param($Request)
     $deadline = [DateTime]::UtcNow.AddMinutes(13)
@@ -691,23 +747,23 @@ function Invoke-FabricLiftDeploy {
             $active.LogRoot = $dedicated.logRoot
         }
         $null = Assert-FabricLiftActiveManifest @active
-        $expanded = Expand-FabricLiftApplicationPackage $packageSource $roots.WorkRoot
-        . Connect-FabricLiftCluster $endpoint -Deadline $deadline
-        if (-not (Test-ServiceFabricApplicationPackage -ApplicationPackagePath $expanded.Path -ApplicationParameter $parameters)) {
-            throw (New-FabricLiftSafeException 'Service Fabric application package validation failed.')
+        $packagePin = Get-FabricLiftProperty $Request 'packageSha256'
+        $treePin = Get-FabricLiftProperty $Request 'packageTreeSha256'
+        $expanded = Expand-FabricLiftApplicationPackage $packageSource $PSScriptRoot
+        if (($null -ne $packagePin -or $null -ne $treePin) -and
+            ($packagePin -isnot [string] -or $expanded.Hash -cne $packagePin -or
+             $treePin -isnot [string] -or $expanded.TreeHash -cne $treePin)) {
+            throw (New-FabricLiftSafeException 'Package changed after offline validation.')
         }
+        . Connect-FabricLiftCluster $endpoint -Deadline $deadline
         $identity = Get-FabricLiftApplicationManifestIdentity $expanded.Path
+        $resolved = Resolve-FabricLiftPackageParameters $identity $parameters
+        Assert-FabricLiftNativePackage $expanded.Path $resolved
+        Assert-FabricLiftPackageUnchanged $expanded
         $sourceManifest = Read-FabricLiftXmlFile (Join-Path $expanded.Path 'ApplicationManifest.xml')
         $applicationManifestHash = Get-FabricLiftProvisionedManifestHash $sourceManifest 'ApplicationManifestType' $install.CodePath
-        $resolved = $identity.Defaults.Clone()
-        foreach ($name in $parameters.Keys) {
-            if (-not $resolved.ContainsKey($name)) {
-                throw (New-FabricLiftSafeException 'An application parameter is not declared by the package.')
-            }
-            $resolved[$name] = $parameters[$name]
-        }
         $parameterHash = Get-FabricLiftParameterHash $resolved
-        $treeHash = Get-FabricLiftDirectoryHash $expanded.Path
+        $treeHash = $expanded.TreeHash
         $ready = Wait-FabricLiftObservationReady $endpoint -ExpectedManifestSha256 $pin -Deadline $deadline
         Assert-FabricLiftObservationTopology $ready $nodeTypes $pin
         $existingApps = @(Get-ServiceFabricApplication -ApplicationName $applicationName `
@@ -742,6 +798,11 @@ function Invoke-FabricLiftDeploy {
             if ($marker.schemaVersion -ne 3 -or $marker.completed -isnot [bool] -or -not $marker.completed -or
                 $marker.imagePath -cnotmatch '^FabricLift/[a-f0-9]{32}$') {
                 throw (New-FabricLiftSafeException 'Interrupted or unverifiable deployment. No registration will be adopted.')
+            }
+            if ($expanded.ArchivePath -and $marker.treeSha256 -cne $treeHash) {
+                # Reconstruct the old image hash without putting cache metadata in the package.
+                $pinJson = ConvertTo-FabricLiftSourcePinJson $expanded.Hash $treeHash
+                $intent.treeSha256 = Get-FabricLiftDirectoryHash $expanded.Path -LegacySourcePinHash (Get-FabricLiftTextHash $pinJson)
             }
             foreach ($field in @('manifestSha256', 'packageSha256', 'treeSha256', 'parametersSha256',
                     'applicationType', 'applicationTypeVersion', 'applicationName', 'applicationManifestSha256')) {
@@ -778,6 +839,9 @@ function Invoke-FabricLiftDeploy {
                     -ImageStoreConnectionString "file:$stage" -ApplicationPackagePathInImageStore 'package' `
                     -TimeoutSec (Get-FabricLiftRemainingTimeout $deadline 120) -ErrorAction Stop
                 $upload = Join-Path $stage 'package'
+                if ((Get-FabricLiftDirectoryHash $upload) -cne $treeHash) {
+                    throw (New-FabricLiftSafeException 'The staged image package differs from the validated source.')
+                }
                 Write-FabricLiftUtf8File $markerPath (ConvertTo-FabricLiftJson $intent) -CreateNew
                 $null = Assert-FabricLiftActiveManifest @active -ImageStoreAction {
                     param($storeRoot)
@@ -798,7 +862,8 @@ function Invoke-FabricLiftDeploy {
         $identityCheck = @{}
         $null = Assert-FabricLiftActiveManifest @active -ImageStoreAction {
             param($storeRoot)
-            Assert-FabricLiftRegisteredPackage $storeRoot $imageName $expanded.Path $treeHash $identity $deadline $applicationManifestHash
+            Assert-FabricLiftRegisteredPackage $storeRoot $imageName $expanded.Path $treeHash $identity $deadline `
+                $applicationManifestHash -ImageTreeHash $intent.treeSha256
             if ($null -ne $dedicated) {
                 $identityCheck.RegistrationId = Get-FabricLiftNativeRegistrationId $storeRoot $identity.TypeName `
                     $identity.TypeVersion $applicationManifestHash
@@ -809,7 +874,7 @@ function Invoke-FabricLiftDeploy {
         }
         if ($null -eq $marker) {
             $null = New-ServiceFabricApplication -ApplicationName $applicationName -ApplicationTypeName $identity.TypeName `
-                -ApplicationTypeVersion $identity.TypeVersion -ApplicationParameter $parameters `
+                -ApplicationTypeVersion $identity.TypeVersion -ApplicationParameter $resolved `
                 -TimeoutSec (Get-FabricLiftRemainingTimeout ($deadline.AddSeconds(-30)) 120) -ErrorAction Stop
         }
         $null = Assert-FabricLiftActiveManifest @active -SkipSdkValidation -ImageStoreAction {
@@ -915,6 +980,7 @@ function Invoke-FabricLiftRequest {
         'bundle' { return Invoke-FabricLiftBundle $Request }
         'fresh' { return Invoke-FabricLiftFresh $Request }
         'deploy' { return Invoke-FabricLiftDeploy $Request }
+        'validate' { return Invoke-FabricLiftValidatePackage $Request }
         default { throw (New-FabricLiftSafeException 'Operation is not supported.') }
     }
 }

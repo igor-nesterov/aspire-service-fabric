@@ -13,6 +13,7 @@ internal static class FabricLiftHostBudget
         operation switch
         {
             "observe" => Observe,
+            "validate" => TimeSpan.FromMinutes(2),
             "fresh" => Build
                 + NativeStart
                 + Readiness

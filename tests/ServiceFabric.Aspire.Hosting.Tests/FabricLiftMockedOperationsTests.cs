@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -782,6 +784,672 @@ public sealed class FabricLiftMockedOperationsTests
         CollectionAssert.AreEqual(
             new[] { "CopyPackage", "RegisterType:Manual", "NewApp:fabric:/Guest" },
             doc.RootElement.EnumerateArray().Select(item => item.GetString()).ToArray()
+        );
+    }
+
+    [TestMethod]
+    public void PreparedArchiveRejectsChangedExtractionEvenWhenItsLocalPinWasRewritten()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = RunPreparedArchive(
+            harness,
+            """
+            $expanded = Get-ChildItem -LiteralPath (Join-Path $PWD 'FabricLiftPackages') -Directory
+            $manifest = Join-Path $expanded.FullName 'ApplicationManifest.xml'
+            Add-Content -LiteralPath $manifest -Value '<!-- changed after validation -->'
+            $pinPath = "$($expanded.FullName).json"
+            $localPin = Read-FabricLiftJsonObject $pinPath 'Application extraction pin'
+            $localPin.extractedSha256 = Get-FabricLiftDirectoryHash $expanded.FullName
+            Write-FabricLiftUtf8File $pinPath (ConvertTo-FabricLiftJson $localPin)
+
+            function Connect-FabricLiftCluster { throw 'Unexpected cluster connection.' }
+            try {
+                [void](Invoke-FabricLiftDeploy $request)
+                throw 'Expected offline package receipt mismatch.'
+            } catch [InvalidOperationException] {
+                [Console]::Out.Write($_.Exception.Message)
+            }
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual("Package changed after offline validation.", result.Stdout);
+    }
+
+    [TestMethod]
+    public void PreparedArchiveUploadsOnlyValidatedPackageFiles()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = RunPreparedArchive(
+            harness,
+            """
+            [void](Invoke-FabricLiftDeploy $request)
+            $upload = Join-Path $script:fixtureStore $script:fixtureImage
+            [Console]::Out.Write(@(Get-ChildItem -LiteralPath $upload -Force -Name) -join ',')
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual("ApplicationManifest.xml", result.Stdout);
+    }
+
+    [TestMethod]
+    public void PreparedArchiveRejectsStagedContentDriftBeforeWritingDeploymentIntent()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = RunPreparedArchive(
+            harness,
+            """
+            function Copy-ServiceFabricApplicationPackage {
+                [CmdletBinding()]
+                param($ApplicationPackagePath, $ImageStoreConnectionString, $ApplicationPackagePathInImageStore, $TimeoutSec)
+                $stage = Join-Path $ImageStoreConnectionString.Substring('file:'.Length) $ApplicationPackagePathInImageStore
+                Copy-Item -LiteralPath $ApplicationPackagePath -Destination $stage -Recurse
+                Set-Content -LiteralPath (Join-Path $stage 'drift.txt') -Value 'not validated'
+            }
+            function Register-ServiceFabricApplicationType { throw 'Unexpected type registration.' }
+            try {
+                [void](Invoke-FabricLiftDeploy $request)
+                throw 'Expected staged package drift rejection.'
+            } catch [InvalidOperationException] {
+                $marker = Get-FabricLiftDeploymentMarkerPath $request.workRoot $request.applicationName
+                if (Test-Path -LiteralPath $marker) { throw 'Unexpected deployment intent.' }
+                [Console]::Out.Write($_.Exception.Message)
+            }
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual(
+            "The staged image package differs from the validated source.",
+            result.Stdout
+        );
+    }
+
+    [TestMethod]
+    public void DeploySubmitsSameEffectiveDefaultAndOverrideValuesAsNativeValidation()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = RunPreparedArchive(
+            harness,
+            """
+            function Test-ServiceFabricApplicationPackage {
+                param([string]$ApplicationPackagePath, [hashtable]$ApplicationParameter)
+                $script:validatedParameters = $ApplicationParameter.Clone()
+                $true
+            }
+            $request.parameters = [pscustomobject]@{ GuestPlacement = 'NodeTypeName == Primary' }
+            [void](Invoke-FabricLiftDeploy $request)
+            $submitted = $script:fixtureApps[0].ApplicationParameters
+            if (-not (Test-FabricLiftParameterSetEqual $script:validatedParameters $submitted)) {
+                throw 'Parameters submitted to Service Fabric differ from native validation.'
+            }
+            [Console]::Out.Write("$($submitted.GuestPlacement)|$($submitted.Instances)")
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual("NodeTypeName == Primary|1", result.Stdout);
+    }
+
+    [TestMethod]
+    public void PreparedSfprojMixedRegistrationReusesTrustedHistoricalV3ReceiptWithoutUpload()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = RunPreparedArchiveWithHistoricalV3Receipt(
+            harness,
+            """
+            if (-not (Test-Path -LiteralPath $historicalPinPath -PathType Leaf)) {
+                throw 'Historical retained image is missing its in-image source pin.'
+            }
+            $reused = Invoke-FabricLiftDeploy $request
+            $after = [IO.File]::ReadAllBytes($markerPath)
+            if ([Convert]::ToBase64String($originalReceiptBytes) -cne
+                [Convert]::ToBase64String($after)) {
+                throw 'Successful reuse changed the original receipt bytes.'
+            }
+            $receiptAfter = Read-FabricLiftJsonObject $markerPath 'Deployment marker'
+            if ($receiptAfter.imagePath -cne $historicalImagePath) {
+                throw 'Successful reuse changed the original receipt ID.'
+            }
+            if ($reused.applications[0].deploymentId -cne $originalReceiptId) {
+                throw 'Successful reuse did not return the original receipt ID.'
+            }
+            if ($mutatingCalls.Count -ne 0) {
+                throw "Reuse uploaded or registered again: $($mutatingCalls -join ',')"
+            }
+            [Console]::Out.Write('Reused original receipt without upload')
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual("Reused original receipt without upload", result.Stdout);
+    }
+
+    [TestMethod]
+    [DataRow("retainedPayload", "Image store package content differs from the deployment marker.")]
+    [DataRow("sidecar", "Existing application extraction differs from its source pin.")]
+    public void PreparedSfprojMixedRegistrationRefusesTamperingBesideHistoricalV3Receipt(
+        string drift,
+        string expected
+    )
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = RunPreparedArchiveWithHistoricalV3Receipt(
+            harness,
+            $$"""
+            switch ('{{drift}}') {
+                'retainedPayload' {
+                    Add-Content -LiteralPath (Join-Path $historicalImagePathOnDisk 'ApplicationManifest.xml') `
+                        -Value '<!-- retained payload changed -->'
+                }
+                'sidecar' {
+                    $pin = Read-FabricLiftJsonObject $preparedSidecarPath 'Application extraction pin'
+                    $pin.extractedSha256 = ('0' * 64)
+                    Write-FabricLiftUtf8File $preparedSidecarPath (ConvertTo-FabricLiftJson $pin)
+                }
+                default { throw 'Unknown tamper row.' }
+            }
+
+            $rejected = $false
+            try {
+                [void](Invoke-FabricLiftDeploy $request)
+                throw 'Expected historical ownership refusal.'
+            } catch [InvalidOperationException] {
+                if ($_.Exception.Message -cne '{{expected.Replace(
+                "'",
+                "''",
+                StringComparison.Ordinal
+            )}}') { throw }
+                $rejected = $true
+            }
+            if (-not $rejected -or $mutatingCalls.Count -ne 0) {
+                throw 'Tampering was not refused before upload or registration.'
+            }
+            $after = [IO.File]::ReadAllBytes($markerPath)
+            if ([Convert]::ToBase64String($originalReceiptBytes) -cne
+                [Convert]::ToBase64String($after)) {
+                throw 'Refusal changed the original receipt bytes.'
+            }
+            [Console]::Out.Write('Tampering refused without upload')
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual("Tampering refused without upload", result.Stdout);
+    }
+
+    [TestMethod]
+    public void PreparedSfprojMixedRegistrationNestedArchiveReusesMiddleSortedHistoricalV3ReceiptWithoutUpload()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = RunPreparedNestedArchiveWithHistoricalV3Receipt(
+            harness,
+            occupyHistoricalPinInArchive: false,
+            """
+            if ($prepared.packageSha256 -cne $expectedArchiveSha256 -or
+                $prepared.packageTreeSha256 -cne $expectedExtractedSha256) {
+                throw 'Offline validation did not emit expected pinless archive hashes.'
+            }
+            $reused = Invoke-FabricLiftDeploy $request
+            $after = [IO.File]::ReadAllBytes($markerPath)
+            if ([Convert]::ToBase64String($originalReceiptBytes) -cne
+                [Convert]::ToBase64String($after)) {
+                throw 'Successful nested archive reuse changed the original receipt bytes.'
+            }
+            $receiptAfter = Read-FabricLiftJsonObject $markerPath 'Deployment marker'
+            if ($receiptAfter.imagePath -cne $historicalImagePath -or
+                $reused.applications[0].deploymentId -cne $originalReceiptId) {
+                throw 'Successful nested archive reuse did not preserve receipt identity.'
+            }
+            if ($mutatingCalls.Count -ne 0) {
+                throw "Nested archive reuse uploaded or registered again: $($mutatingCalls -join ',')"
+            }
+            [Console]::Out.Write('Reused middle-sorted historical receipt without upload')
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual("Reused middle-sorted historical receipt without upload", result.Stdout);
+    }
+
+    [TestMethod]
+    [DataRow(
+        "retainedPin",
+        "Image store package content differs from the deployment marker.",
+        DisplayName = "WhenRetainedHistoricalSourcePinAlteredThenNestedDeployRefusesWithoutUpload"
+    )]
+    [DataRow(
+        "retainedNestedPayload",
+        "Image store package content differs from the deployment marker.",
+        DisplayName = "WhenRetainedNestedPayloadAlteredThenNestedDeployRefusesWithoutUpload"
+    )]
+    [DataRow(
+        "missingSidecar",
+        "Existing application extraction differs from its source pin.",
+        DisplayName = "WhenPreparedArchiveSidecarDeletedThenNestedDeployRefusesWithoutUpload"
+    )]
+    public void PreparedSfprojMixedRegistrationNestedArchiveRefusesPinPayloadOrMissingSidecarTampering(
+        string drift,
+        string expected
+    )
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = RunPreparedNestedArchiveWithHistoricalV3Receipt(
+            harness,
+            occupyHistoricalPinInArchive: false,
+            $$"""
+            switch ('{{drift}}') {
+                'retainedPin' {
+                    Write-FabricLiftUtf8File $historicalPinPath '{"archiveSha256":"0","extractedSha256":"0"}'
+                }
+                'retainedNestedPayload' {
+                    Add-Content -LiteralPath (Join-Path $historicalImagePathOnDisk 'GuestService\Code\payload.txt') `
+                        -Value 'tampered'
+                }
+                'missingSidecar' {
+                    Remove-Item -LiteralPath $preparedSidecarPath -Force
+                }
+                default { throw 'Unknown nested tamper row.' }
+            }
+
+            $rejected = $false
+            try {
+                [void](Invoke-FabricLiftDeploy $request)
+                throw 'Expected nested historical ownership refusal.'
+            } catch [InvalidOperationException] {
+                if ($_.Exception.Message -cne '{{expected.Replace(
+                "'",
+                "''",
+                StringComparison.Ordinal
+            )}}') { throw }
+                $rejected = $true
+            }
+            if (-not $rejected -or $mutatingCalls.Count -ne 0) {
+                throw 'Nested tampering was not refused before upload or registration.'
+            }
+            $after = [IO.File]::ReadAllBytes($markerPath)
+            if ([Convert]::ToBase64String($originalReceiptBytes) -cne
+                [Convert]::ToBase64String($after)) {
+                throw 'Refusal changed the original receipt bytes.'
+            }
+            [Console]::Out.Write('Nested tampering refused without upload')
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual("Nested tampering refused without upload", result.Stdout);
+    }
+
+    [TestMethod]
+    public void PreparedSfprojMixedRegistrationRefusesArchiveOccupyingHistoricalPinPathBesideMismatchedV3Receipt()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var result = RunPreparedNestedArchiveWithHistoricalV3Receipt(
+            harness,
+            occupyHistoricalPinInArchive: true,
+            """
+            $rejected = $false
+            try {
+                [void](Invoke-FabricLiftDeploy $request)
+                throw 'Expected occupied historical pin path refusal.'
+            } catch [InvalidOperationException] {
+                if ($_.Exception.Message -cne 'Application archive occupies the historical extraction pin path.') {
+                    throw
+                }
+                $rejected = $true
+            }
+            if (-not $rejected -or $mutatingCalls.Count -ne 0) {
+                throw 'Occupied historical pin path was not refused before upload or registration.'
+            }
+            $after = [IO.File]::ReadAllBytes($markerPath)
+            if ([Convert]::ToBase64String($originalReceiptBytes) -cne
+                [Convert]::ToBase64String($after)) {
+                throw 'Occupied pin refusal changed the original receipt bytes.'
+            }
+            [Console]::Out.Write('Occupied historical pin path refused without upload')
+            """
+        );
+
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        Assert.AreEqual("Occupied historical pin path refused without upload", result.Stdout);
+    }
+
+    private static FabricLiftScriptResult RunPreparedNestedArchiveWithHistoricalV3Receipt(
+        FabricLiftOfflineScriptHarness harness,
+        bool occupyHistoricalPinInArchive,
+        string check
+    )
+    {
+        var (work, data, log) = harness.CreateIsolatedRoots("prepared-nested-legacy-receipt");
+        var sfprojOutput = harness.CreateDirectoryPackage(
+            "prepared-nested-sfproj-output",
+            DeclaredParameterManifestXml.Replace(
+                "GuestType",
+                "ProjectType",
+                StringComparison.Ordinal
+            )
+        );
+        const string manifestFile = "ApplicationManifest.xml";
+        const string sourcePinFile = "FabricLiftSourcePin.json";
+        const string nestedPayloadEntry = "GuestService/Code/payload.txt";
+        const string historicalId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const string applicationName = "fabric:/Guest";
+        var manifestPin = new string('C', 64);
+        var manifest = DeclaredParameterManifestXml.ReplaceLineEndings("\n");
+        var manifestBytes = Encoding.UTF8.GetBytes(manifest);
+        const string payloadText = "service-code-v1\n";
+        var payloadBytes = Encoding.UTF8.GetBytes(payloadText);
+
+        var entries = new Dictionary<string, string>
+        {
+            [manifestFile] = manifest,
+            [nestedPayloadEntry] = payloadText,
+        };
+        if (occupyHistoricalPinInArchive)
+        {
+            entries[sourcePinFile] = """{"archiveSha256":"embedded"}""";
+        }
+
+        var archive = harness.CreateSfpkgArchive("prepared-nested-legacy.sfpkg", entries);
+
+        static string HashUtf8(string value) =>
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+
+        var archiveSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(archive)));
+        var manifestSha256 = Convert.ToHexString(SHA256.HashData(manifestBytes));
+        var payloadSha256 = Convert.ToHexString(SHA256.HashData(payloadBytes));
+        var manifestRecord = $"23:{manifestFile}{manifestSha256}";
+        var payloadRecord = $"29:{nestedPayloadEntry}{payloadSha256}";
+        var extractedSha256 = HashUtf8(manifestRecord + payloadRecord);
+        var sourcePinJson =
+            $$"""{"archiveSha256":"{{archiveSha256}}","extractedSha256":"{{extractedSha256}}"}""";
+        var historicalTreeSha256 = HashUtf8(
+            $"{manifestRecord}24:{sourcePinFile}{HashUtf8(sourcePinJson)}{payloadRecord}"
+        );
+        var parametersSha256 = HashUtf8("""{"GUESTPLACEMENT":"NodeTypeName == Primary"}""");
+        var markerPath = Path.Combine(
+            work,
+            "FabricLiftDeployments",
+            $"{HashUtf8(applicationName)}.json"
+        );
+
+        var historicalReceipt = $$"""
+            {"schemaVersion":3,
+            "manifestSha256":"{{manifestPin}}",
+            "packageSha256":"{{archiveSha256}}",
+            "treeSha256":"{{historicalTreeSha256}}",
+            "applicationName":"{{applicationName}}",
+            "applicationType":"GuestType",
+            "applicationTypeVersion":"1.0.0",
+            "applicationManifestSha256":"DF276128E91B5A381560D8821B419C11574D9855D85DE6C0D938EFBE45018B92",
+            "nativeApplicationId":"GuestType_App1",
+            "parametersSha256":"{{parametersSha256}}",
+            "imagePath":"FabricLift/{{historicalId}}",
+            "completed":true}
+            """.ReplaceLineEndings(string.Empty);
+        return harness.RunIsolatedScript(
+            $$"""
+            {{MockedDeploySetup}}
+            $script:fixturePin = '{{manifestPin}}'
+            function Import-Module { param($Name, [switch]$Force) }
+            $request = ConvertFrom-Json '{{JsonSerializer.Serialize(new
+            {
+                endpoint = "127.0.0.1:19000",
+                workRoot = work,
+                dataRoot = data,
+                logRoot = log,
+                nodeTypes = new[] { new { name = "Primary", count = 1 }, new { name = "Worker", count = 1 } },
+                applicationName,
+                packagePath = archive,
+                parameters = new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == Primary" }
+            })}}'
+            $request | Add-Member -NotePropertyMembers @{
+                snapshotPackage = $true
+                manifestSha256 = $script:fixturePin
+            }
+
+            $sfprojRequest = $request | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            $sfprojRequest.applicationName = 'fabric:/Project'
+            $sfprojRequest.packagePath = '{{sfprojOutput.Replace("'", "''", StringComparison.Ordinal)}}'
+            $sfprojRequest.snapshotPackage = $false
+            $sfprojPrepared = Invoke-FabricLiftValidatePackage $sfprojRequest
+            if ($sfprojPrepared.packageTypeName -cne 'ProjectType' -or
+                $null -ne $sfprojPrepared.packagePath) {
+                throw 'Mixed registration did not prepare the .sfproj output as expected.'
+            }
+
+            function Test-ServiceFabricApplicationPackage {
+                param([string]$ApplicationPackagePath, [hashtable]$ApplicationParameter)
+                $script:validatedArchivePath = $ApplicationPackagePath
+                $true
+            }
+            $prepared = Invoke-FabricLiftValidatePackage $request
+            $preparedSidecarPath = "${script:validatedArchivePath}.json"
+            $expectedArchiveSha256 = '{{archiveSha256}}'
+            $expectedExtractedSha256 = '{{extractedSha256}}'
+            $request.packagePath = $prepared.packagePath
+            $request | Add-Member -NotePropertyMembers @{
+                packageSha256 = $prepared.packageSha256
+                packageTreeSha256 = $prepared.packageTreeSha256
+            }
+
+            $originalReceiptId = '{{historicalId}}'
+            $historicalImagePath = "FabricLift/$originalReceiptId"
+            $historicalImagePathOnDisk = Join-Path $script:fixtureStore $historicalImagePath
+            $nestedCodeDir = Join-Path $historicalImagePathOnDisk 'GuestService\Code'
+            [void](New-Item -ItemType Directory -Path $nestedCodeDir -Force)
+            [IO.File]::WriteAllBytes((Join-Path $historicalImagePathOnDisk '{{manifestFile}}'),
+                [Convert]::FromBase64String('{{Convert.ToBase64String(manifestBytes)}}'))
+            [IO.File]::WriteAllBytes((Join-Path $nestedCodeDir 'payload.txt'),
+                [Convert]::FromBase64String('{{Convert.ToBase64String(payloadBytes)}}'))
+            $historicalPinPath = Join-Path $historicalImagePathOnDisk '{{sourcePinFile}}'
+            [IO.File]::WriteAllBytes($historicalPinPath, [Text.Encoding]::UTF8.GetBytes('{{sourcePinJson}}'))
+
+            $script:fixtureImage = $historicalImagePath
+            $script:fixtureTypes = @([pscustomobject]@{
+                ApplicationTypeName = 'GuestType'
+                ApplicationTypeVersion = '1.0.0'
+            })
+            [void](New-ServiceFabricApplication -ApplicationName '{{applicationName}}' `
+                -ApplicationTypeName 'GuestType' -ApplicationTypeVersion '1.0.0' `
+                -ApplicationParameter @{ GuestPlacement = 'NodeTypeName == Primary' } -TimeoutSec 30)
+            $mutatingCalls.Clear()
+
+            $markerPath = '{{markerPath.Replace("'", "''", StringComparison.Ordinal)}}'
+            $originalReceiptBytes = [Text.Encoding]::UTF8.GetBytes('{{historicalReceipt}}')
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $markerPath))
+            [IO.File]::WriteAllBytes($markerPath, $originalReceiptBytes)
+            {{check}}
+            """,
+            mockDedicatedHost: true
+        );
+    }
+
+    private static FabricLiftScriptResult RunPreparedArchive(
+        FabricLiftOfflineScriptHarness harness,
+        string check
+    )
+    {
+        var (work, data, log) = harness.CreateIsolatedRoots("prepared-archive");
+        var archive = harness.CreateSfpkgArchive(
+            "prepared.sfpkg",
+            new Dictionary<string, string>
+            {
+                ["ApplicationManifest.xml"] = DeclaredParameterManifestXml.Replace(
+                    "</Parameters>",
+                    "<Parameter Name=\"Instances\" DefaultValue=\"1\" /></Parameters>",
+                    StringComparison.Ordinal
+                ),
+            }
+        );
+        return harness.RunIsolatedScript(
+            $$"""
+            {{MockedDeploySetup}}
+            $script:fixturePin = ('C' * 64)
+            # Native SDK boundary is mocked; exercise the real offline and deployment entry points.
+            function Import-Module { param($Name, [switch]$Force) }
+            $request = ConvertFrom-Json '{{JsonSerializer.Serialize(new
+            {
+                endpoint = "127.0.0.1:19000",
+                workRoot = work,
+                dataRoot = data,
+                logRoot = log,
+                nodeTypes = new[] { new { name = "Primary", count = 1 }, new { name = "Worker", count = 1 } },
+                applicationName = "fabric:/Guest",
+                packagePath = archive,
+                parameters = new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == Primary" }
+            })}}'
+            $request | Add-Member -NotePropertyMembers @{ snapshotPackage = $true; manifestSha256 = $script:fixturePin }
+            $receipt = Invoke-FabricLiftValidatePackage $request
+            $request.packagePath = $receipt.packagePath
+            $request | Add-Member -NotePropertyMembers @{
+                packageSha256 = $receipt.packageSha256
+                packageTreeSha256 = $receipt.packageTreeSha256
+            }
+            {{check}}
+            """,
+            mockDedicatedHost: true
+        );
+    }
+
+    private static FabricLiftScriptResult RunPreparedArchiveWithHistoricalV3Receipt(
+        FabricLiftOfflineScriptHarness harness,
+        string check
+    )
+    {
+        var (work, data, log) = harness.CreateIsolatedRoots("prepared-legacy-receipt");
+        var sfprojOutput = harness.CreateDirectoryPackage(
+            "prepared-sfproj-output",
+            DeclaredParameterManifestXml.Replace(
+                "GuestType",
+                "ProjectType",
+                StringComparison.Ordinal
+            )
+        );
+        const string manifestFile = "ApplicationManifest.xml";
+        const string sourcePinFile = "FabricLiftSourcePin.json";
+        const string historicalId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const string applicationName = "fabric:/Guest";
+        var manifestPin = new string('C', 64);
+        var manifest = DeclaredParameterManifestXml.ReplaceLineEndings("\n");
+        var manifestBytes = Encoding.UTF8.GetBytes(manifest);
+        var archive = harness.CreateSfpkgArchive(
+            "prepared-legacy.sfpkg",
+            new Dictionary<string, string> { [manifestFile] = manifest }
+        );
+
+        // HEAD 17a1dc310d8616c78e83fec5bf5df17b8a160385: records are name length, name,
+        // then uppercase file hash, sorted by path. PS 5.1 wraps both string pins in
+        // one compact JSON object written as UTF-8 without BOM or final newline.
+        static string HashUtf8(string value) =>
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+
+        var archiveSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(archive)));
+        var manifestSha256 = Convert.ToHexString(SHA256.HashData(manifestBytes));
+        var manifestRecord = $"23:{manifestFile}{manifestSha256}";
+        var extractedSha256 = HashUtf8(manifestRecord);
+        var sourcePinJson =
+            $$"""{"archiveSha256":"{{archiveSha256}}","extractedSha256":"{{extractedSha256}}"}""";
+        var historicalTreeSha256 = HashUtf8(
+            $"{manifestRecord}24:{sourcePinFile}{HashUtf8(sourcePinJson)}"
+        );
+        var parametersSha256 = HashUtf8("""{"GUESTPLACEMENT":"NodeTypeName == Primary"}""");
+        var markerPath = Path.Combine(
+            work,
+            "FabricLiftDeployments",
+            $"{HashUtf8(applicationName)}.json"
+        );
+
+        // Completed, non-dedicated v3 receipt in HEAD field order. Manifest digest
+        // comes from HEAD's offline deployment with the mocked ImageBuilder projection.
+        var historicalReceipt = $$"""
+            {"schemaVersion":3,
+            "manifestSha256":"{{manifestPin}}",
+            "packageSha256":"{{archiveSha256}}",
+            "treeSha256":"{{historicalTreeSha256}}",
+            "applicationName":"{{applicationName}}",
+            "applicationType":"GuestType",
+            "applicationTypeVersion":"1.0.0",
+            "applicationManifestSha256":"DF276128E91B5A381560D8821B419C11574D9855D85DE6C0D938EFBE45018B92",
+            "nativeApplicationId":"GuestType_App1",
+            "parametersSha256":"{{parametersSha256}}",
+            "imagePath":"FabricLift/{{historicalId}}",
+            "completed":true}
+            """.ReplaceLineEndings(string.Empty);
+        return harness.RunIsolatedScript(
+            $$"""
+            {{MockedDeploySetup}}
+            $script:fixturePin = '{{manifestPin}}'
+            function Import-Module { param($Name, [switch]$Force) }
+            $request = ConvertFrom-Json '{{JsonSerializer.Serialize(new
+            {
+                endpoint = "127.0.0.1:19000",
+                workRoot = work,
+                dataRoot = data,
+                logRoot = log,
+                nodeTypes = new[] { new { name = "Primary", count = 1 }, new { name = "Worker", count = 1 } },
+                applicationName,
+                packagePath = archive,
+                parameters = new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == Primary" }
+            })}}'
+            $request | Add-Member -NotePropertyMembers @{
+                snapshotPackage = $true
+                manifestSha256 = $script:fixturePin
+            }
+
+            # Model mixed registration's .sfproj output plus prebuilt-archive validation.
+            # The .sfproj branch leaves its package path in place; the archive branch reuses
+            # the same private snapshot and receipt for the deploy.
+            $sfprojRequest = $request | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            $sfprojRequest.applicationName = 'fabric:/Project'
+            $sfprojRequest.packagePath = '{{sfprojOutput.Replace("'", "''", StringComparison.Ordinal)}}'
+            $sfprojRequest.snapshotPackage = $false
+            $sfprojPrepared = Invoke-FabricLiftValidatePackage $sfprojRequest
+            if ($sfprojPrepared.packageTypeName -cne 'ProjectType' -or
+                $null -ne $sfprojPrepared.packagePath) {
+                throw 'Mixed registration did not prepare the .sfproj output as expected.'
+            }
+
+            function Test-ServiceFabricApplicationPackage {
+                param([string]$ApplicationPackagePath, [hashtable]$ApplicationParameter)
+                $script:validatedArchivePath = $ApplicationPackagePath
+                $true
+            }
+            $prepared = Invoke-FabricLiftValidatePackage $request
+            $preparedSidecarPath = "${script:validatedArchivePath}.json"
+            $request.packagePath = $prepared.packagePath
+            $request | Add-Member -NotePropertyMembers @{
+                packageSha256 = '{{archiveSha256}}'
+                packageTreeSha256 = '{{extractedSha256}}'
+            }
+
+            $originalReceiptId = '{{historicalId}}'
+            $historicalImagePath = "FabricLift/$originalReceiptId"
+            $historicalImagePathOnDisk = Join-Path $script:fixtureStore $historicalImagePath
+            [void](New-Item -ItemType Directory -Path $historicalImagePathOnDisk)
+            [IO.File]::WriteAllBytes((Join-Path $historicalImagePathOnDisk '{{manifestFile}}'),
+                [Convert]::FromBase64String('{{Convert.ToBase64String(manifestBytes)}}'))
+            $historicalPinPath = Join-Path $historicalImagePathOnDisk '{{sourcePinFile}}'
+            [IO.File]::WriteAllBytes($historicalPinPath, [Text.Encoding]::UTF8.GetBytes('{{sourcePinJson}}'))
+
+            $script:fixtureImage = $historicalImagePath
+            $script:fixtureTypes = @([pscustomobject]@{
+                ApplicationTypeName = 'GuestType'
+                ApplicationTypeVersion = '1.0.0'
+            })
+            [void](New-ServiceFabricApplication -ApplicationName '{{applicationName}}' `
+                -ApplicationTypeName 'GuestType' -ApplicationTypeVersion '1.0.0' `
+                -ApplicationParameter @{ GuestPlacement = 'NodeTypeName == Primary' } -TimeoutSec 30)
+            $mutatingCalls.Clear()
+
+            $markerPath = '{{markerPath.Replace("'", "''", StringComparison.Ordinal)}}'
+            $originalReceiptBytes = [Text.Encoding]::UTF8.GetBytes('{{historicalReceipt}}')
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $markerPath))
+            [IO.File]::WriteAllBytes($markerPath, $originalReceiptBytes)
+            {{check}}
+            """,
+            mockDedicatedHost: true
         );
     }
 

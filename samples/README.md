@@ -1,18 +1,56 @@
 # FabricLift guest sample
 
-On Windows with .NET 10, Aspire 17, a trusted ASP.NET Core development certificate, Windows
-PowerShell 5.1 with policy permitting local scripts, and a local Service Fabric installation:
+The source tree in this guide packages `ServiceFabric.Aspire.Hosting`
+`17.0.1-preview.2`.
+
+On Windows with .NET 10, Aspire 17, a trusted ASP.NET Core development
+certificate, Windows PowerShell 5.1 with policy permitting local scripts, and
+a local Service Fabric installation:
 
 ```powershell
-dotnet build .\FabricLift.slnx
-dotnet run --project .\samples\FabricLift.AppHost
+dotnet restore .\FabricLift.slnx
+dotnet build .\FabricLift.slnx -c Release
+dotnet run --project .\samples\FabricLift.AppHost -c Release
 ```
 
 Default mode observes `127.0.0.1:19000`. It neither provisions nor deploys.
-AppHost's build stages `GuestPackage` in its output directory. Service Fabric,
-not Aspire, launches `FabricLift.Guest.exe` as a stateless guest executable.
-The package requests one instance with `GuestPlacement=NodeTypeName == Worker`.
-The guest needs the .NET 10 runtime on its Service Fabric machine.
+The sample registers two applications at `fabric:/FabricLiftGuest` and
+`fabric:/FabricLiftSecond`, with application types `FabricLiftGuestType` and
+`FabricLiftSecondType`.
+
+`FabricLift.GuestApp.sfproj` and `FabricLift.SecondApp.sfproj` are genuine
+Service Fabric application projects hosted by `Microsoft.NET.Sdk`. Both
+contain `ApplicationPackageRoot` and reference the same modern SDK-style
+`FabricLift.Guest` executable. That service project keeps its real
+`PackageRoot\ServiceManifest.xml`; no AppHost staging target copies an
+assembled package.
+
+The `.sfproj` files use NuGet's normal `PackageReference` restore for
+`Microsoft.VisualStudio.Azure.Fabric.MSBuild` version `1.7.9` and explicitly
+import its official application props and targets. They target `net10.0`
+without requesting .NET Framework 4.7.2 reference assemblies. An ordinary
+`dotnet build
+.\FabricLift.slnx -c Release` builds the solution projects, but only an
+explicit deployment producer invokes `Package` for deployment. The NuGet-backed
+producer runs `dotnet msbuild -restore -t:Package` and `Release` unless the
+call's configuration argument changes it. The sample avoids IDE-local
+**Service Fabric Tools** imports. A `.sfproj` with those imports needs matching
+Visual Studio/Build Tools and uses full `MSBuild.exe`.
+
+The Service Fabric package target publishes the shared guest's build outputs
+and copies the application and service `PackageRoot` trees. The producer passes
+a fresh private `PackageLocation`; it does not overwrite package output selected
+by the user and does not use the source `pkg\Release` directory as a cache.
+Service Fabric, not Aspire, launches
+`FabricLift.Guest.exe` as a stateless guest executable; the guest needs the
+.NET 10 runtime on its Service Fabric machine. The official target accepts an
+owned `PackageLocation` containing spaces.
+
+Both app manifests declare `GuestPlacement` and request one instance. The
+sample value is `NodeTypeName == Worker`; the native worker node type supplies
+that placement property. Validate the target cluster's generated/native
+placement properties before changing it. A stale or misspelled constraint can
+leave valid packages undeployed or replicas pending.
 
 Set `FabricLift__Mode` explicitly for operator actions:
 
@@ -21,6 +59,62 @@ Set `FabricLift__Mode` explicitly for operator actions:
 | `bundle` | `FabricLift__WorkRoot`, `FabricLift__DataRoot`, `FabricLift__LogRoot` | Generate cluster configuration without provisioning or deploying. |
 | `existing` | `FabricLift__ManifestSha256` | Observe the expected cluster; deploy only against the supplied SHA-256 manifest pin. |
 | `fresh` | `FabricLift__WorkRoot`, `FabricLift__DataRoot`, `FabricLift__LogRoot` | On a dedicated machine, provision; deploy only after readiness using the returned pin. |
+
+Only `existing` and `fresh` can reach explicit app deployment. Observe and
+bundle do not execute project packaging or publish targets. Registering a
+project trusts its project graph and all MSBuild custom tasks with the AppHost
+user's identity. FabricLift does not sandbox them and cannot contain a custom
+tool that detaches from MSBuild.
+
+The sample AppHost calls:
+
+```csharp
+cluster.AddServiceFabricProject(
+    "guest",
+    "fabric:/FabricLiftGuest",
+    "../FabricLift.GuestApp/FabricLift.GuestApp.sfproj",
+    new Dictionary<string, string> {
+        ["GuestPlacement"] = "NodeTypeName == Worker"
+    }
+);
+```
+
+Use `AddServiceFabricApplication` instead when a package was produced and
+validated elsewhere. That prebuilt form accepts a package directory or
+`.sfpkg` and does not run project or publish targets. Both forms keep the
+same URI/type, parameter forwarding, manifest-pin, native validation, and
+placement behavior. Relative project paths resolve from the AppHost directory;
+absolute local paths are also accepted. On Windows the producer accepts safe
+drive paths ending in `.sfproj`; it rejects unsafe command characters,
+trailing-dot/space segments, and reparse components.
+
+Projects that directly import legacy Service Fabric Tools or have a sibling
+`packages.config` use x64 Visual Studio/Build Tools `MSBuild.exe` discovered by
+the Visual Studio Installer's `vswhere.exe`. Discovery checks each direct
+legacy import against literal local paths or standard MSBuild directories and
+the installation's default `$(VisualStudioVersion)`. An import pinned to
+`v17.0` is not satisfied by an installation with only `v18.0` tools.
+FabricLift does not evaluate conditions, custom properties, overrides, or
+indirect imports. Install the matching tools, use direct local imports, or
+build externally and use a prebuilt package if discovery cannot resolve them.
+
+An explicit project-backed deployment creates a fresh, host-owned package for
+each unique project/configuration pair and validates all inputs before cluster
+changes. Mixed prebuilt inputs are snapped into private storage and deployment
+checks both source and expanded-tree digests against the validation receipt.
+Native validation and deployment use the same effective parameters. A retry after an
+interruption repackages into owned output; it does not reuse partial source
+package state or adopt old image-store content. Deployment receipt and marker
+checks remain authoritative after production. A successful later AppHost run
+repackages and can observe an unchanged app, while changed app type/service
+definitions still require the usual Service Fabric lifecycle rather than an
+in-place source overwrite.
+
+For dedicated mode, keep `.sfproj` files outside work, data, and log roots.
+Prebuilt packages can live beside generated state under the work root
+(for example, `Work\Inputs\Guest.sfpkg`), but cannot be the work root itself,
+overlap generated work state, or overlap the data or log roots. Prebuilt-only
+runs validate packages at deployment, not before Fresh preflight.
 
 Existing mode reads the active data and log roots from the local installation and stores
 deployment markers under `%LOCALAPPDATA%\FabricLift\<manifest-pin>`. It requires a pinned

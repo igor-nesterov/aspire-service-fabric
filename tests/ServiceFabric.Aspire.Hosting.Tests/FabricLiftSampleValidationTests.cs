@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
@@ -8,42 +9,6 @@ namespace ServiceFabric.Aspire.Hosting.Tests;
 [TestClass]
 public sealed class FabricLiftSampleValidationTests
 {
-    [TestMethod]
-    [TestCategory("NativeOnly")]
-    public void StagedSampleGuestPackagePassesNativeValidationWhileUnstagedSourceFailsClosed()
-    {
-        using var harness = new FabricLiftOfflineScriptHarness();
-        var repoRoot = FabricLiftOfflineScriptHarness.GetRepositoryRoot();
-        var unstagedSource = Path.Combine(
-            repoRoot,
-            "samples",
-            "FabricLift.AppHost",
-            "GuestPackage"
-        );
-        var stagedPackage = LocateStagedSampleGuestPackage(repoRoot);
-        var script = $$"""
-            $ErrorActionPreference = 'Stop'
-            Set-StrictMode -Version 2.0
-            Import-Module ServiceFabric -ErrorAction Stop
-            $stagedValid = [bool](Test-ServiceFabricApplicationPackage -ApplicationPackagePath '{{stagedPackage}}')
-            $unstagedValid = $false
-            try {
-                $unstagedValid = [bool](Test-ServiceFabricApplicationPackage -ApplicationPackagePath '{{unstagedSource}}')
-            }
-            catch {
-                $unstagedValid = $false
-            }
-            [Console]::Out.Write((ConvertTo-Json @{ stagedValid = $stagedValid; unstagedValid = $unstagedValid } -Compress))
-            """;
-
-        var result = harness.RunIsolatedScript(script);
-
-        Assert.AreEqual(0, result.ExitCode, result.Stderr);
-        using var doc = JsonDocument.Parse(result.Stdout);
-        Assert.IsTrue(doc.RootElement.GetProperty("stagedValid").GetBoolean());
-        Assert.IsFalse(doc.RootElement.GetProperty("unstagedValid").GetBoolean());
-    }
-
     [TestMethod]
     [TestCategory("NativeOnly")]
     public void SampleGuestPlacementConstraintMatchesGeneratedClusterManifestProperties()
@@ -76,48 +41,292 @@ public sealed class FabricLiftSampleValidationTests
             "ClusterManifest.xml"
         );
         var workerProperties = ReadNodeTypePlacementProperties(clusterManifestPath, "Worker");
-        var sampleConstraintProperty = ReadSampleGuestPlacementPropertyName(repoRoot);
-        CollectionAssert.Contains(
-            workerProperties,
-            sampleConstraintProperty,
-            $"Sample GuestPlacement references placement property '{sampleConstraintProperty}', which is absent from generated Worker PlacementProperties ({string.Join(", ", workerProperties)})."
+        foreach (var projectFolder in new[] { "FabricLift.GuestApp", "FabricLift.SecondApp" })
+        {
+            var sampleConstraintProperty = ReadSampleGuestPlacementPropertyName(
+                repoRoot,
+                projectFolder
+            );
+            CollectionAssert.Contains(
+                workerProperties,
+                sampleConstraintProperty,
+                $"Sample {projectFolder} GuestPlacement references placement property '{sampleConstraintProperty}', which is absent from generated Worker PlacementProperties ({string.Join(", ", workerProperties)})."
+            );
+        }
+    }
+
+    [TestMethod]
+    [TestCategory("NativeOnly")]
+    public async Task SampleProjectsPackageGuestExecutableAndProduceStableDeploymentHashAcrossReruns()
+    {
+        using var harness = new FabricLiftOfflineScriptHarness();
+        var repoRoot = FabricLiftOfflineScriptHarness.GetRepositoryRoot();
+        var guestProject = Path.Combine(
+            repoRoot,
+            "samples",
+            "FabricLift.GuestApp",
+            "FabricLift.GuestApp.sfproj"
+        );
+        var secondProject = Path.Combine(
+            repoRoot,
+            "samples",
+            "FabricLift.SecondApp",
+            "FabricLift.SecondApp.sfproj"
+        );
+        var unstagedGuest = Path.Combine(
+            repoRoot,
+            "samples",
+            "FabricLift.GuestApp",
+            "ApplicationPackageRoot"
+        );
+        var unstagedSecond = Path.Combine(
+            repoRoot,
+            "samples",
+            "FabricLift.SecondApp",
+            "ApplicationPackageRoot"
+        );
+
+        var firstRun = await PrepareSamplePackagesAsync(
+            harness,
+            guestProject,
+            secondProject,
+            unstagedGuest,
+            unstagedSecond
+        );
+        var secondRun = await PrepareSamplePackagesAsync(
+            harness,
+            guestProject,
+            secondProject,
+            unstagedGuest,
+            unstagedSecond
+        );
+
+        Assert.IsFalse(
+            Directory.Exists(Path.Combine(repoRoot, "samples", "FabricLift.GuestApp", "pkg")),
+            "Sample packaging must not populate default samples/FabricLift.GuestApp/pkg."
+        );
+        Assert.IsFalse(
+            Directory.Exists(Path.Combine(repoRoot, "samples", "FabricLift.SecondApp", "pkg")),
+            "Sample packaging must not populate default samples/FabricLift.SecondApp/pkg."
+        );
+        Assert.AreEqual("FabricLiftGuestType", firstRun.Guest.TypeName);
+        Assert.AreEqual("1.0.0", firstRun.Guest.TypeVersion);
+        Assert.AreEqual("FabricLiftSecondType", firstRun.Second.TypeName);
+        Assert.AreEqual("1.0.0", firstRun.Second.TypeVersion);
+        Assert.AreEqual(firstRun.Guest.PackageSha256, secondRun.Guest.PackageSha256);
+        Assert.AreEqual(firstRun.Second.PackageSha256, secondRun.Second.PackageSha256);
+        Assert.AreEqual(firstRun.Guest.TreeSha256, secondRun.Guest.TreeSha256);
+        Assert.AreEqual(firstRun.Second.TreeSha256, secondRun.Second.TreeSha256);
+        Assert.AreEqual(firstRun.Guest.ManifestSha256, secondRun.Guest.ManifestSha256);
+        Assert.AreEqual(firstRun.Second.ManifestSha256, secondRun.Second.ManifestSha256);
+        Assert.AreEqual(firstRun.Guest.ParametersSha256, secondRun.Guest.ParametersSha256);
+        Assert.AreEqual(firstRun.Second.ParametersSha256, secondRun.Second.ParametersSha256);
+        Assert.AreNotEqual(firstRun.Guest.PackageSha256, firstRun.Second.PackageSha256);
+        Assert.AreNotEqual(firstRun.Guest.ParametersSha256, firstRun.Second.ParametersSha256);
+    }
+
+    private static async Task<(
+        SampleReceipt Guest,
+        SampleReceipt Second
+    )> PrepareSamplePackagesAsync(
+        FabricLiftOfflineScriptHarness harness,
+        string guestProject,
+        string secondProject,
+        string unstagedGuest,
+        string unstagedSecond
+    )
+    {
+        var outputRoot = Path.Combine(
+            harness.RootDirectory,
+            "Private Package Output",
+            Guid.NewGuid().ToString("N")
+        );
+        Directory.CreateDirectory(outputRoot);
+        var guestOutput = Path.Combine(outputRoot, "guest");
+        var secondOutput = Path.Combine(outputRoot, "second");
+        await InvokeOfficialPackageAsync(guestProject, guestOutput).ConfigureAwait(false);
+        await InvokeOfficialPackageAsync(secondProject, secondOutput).ConfigureAwait(false);
+
+        Assert.IsFalse(
+            Directory.Exists(Path.Combine(Path.GetDirectoryName(guestProject)!, "pkg", "Release")),
+            "Official Package command must not populate the sample's default package output."
+        );
+        Assert.IsFalse(
+            Directory.Exists(Path.Combine(Path.GetDirectoryName(secondProject)!, "pkg", "Release")),
+            "Official Package command must not populate the sample's default package output."
+        );
+
+        return (
+            InspectStagedPackage(
+                harness,
+                guestOutput,
+                "FabricLiftGuestType",
+                "NodeTypeName == StatelessApi",
+                unstagedGuest
+            ),
+            InspectStagedPackage(
+                harness,
+                secondOutput,
+                "FabricLiftSecondType",
+                "NodeTypeName == StatelessWorker",
+                unstagedSecond
+            )
         );
     }
 
-    private static string LocateStagedSampleGuestPackage(string repoRoot)
+    private static SampleReceipt InspectStagedPackage(
+        FabricLiftOfflineScriptHarness harness,
+        string packagePath,
+        string expectedType,
+        string placementOverride,
+        string unstagedSource
+    )
     {
-        var testOutput = new DirectoryInfo(
-            Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory)
+        var appManifest = Path.Combine(packagePath, "ApplicationManifest.xml");
+        var serviceManifest = Path.Combine(packagePath, "GuestService", "ServiceManifest.xml");
+        var exePath = Path.Combine(packagePath, "GuestService", "Code", "FabricLift.Guest.exe");
+        var dllPath = Path.Combine(packagePath, "GuestService", "Code", "FabricLift.Guest.dll");
+
+        Assert.IsTrue(File.Exists(appManifest), "Missing staged ApplicationManifest.xml.");
+        Assert.IsTrue(
+            File.Exists(serviceManifest),
+            "Missing staged GuestService/ServiceManifest.xml."
         );
-        var configuration =
-            testOutput.Parent?.Name
-            ?? throw new InvalidOperationException(
-                "Test output configuration could not be determined."
-            );
-        var stagedPackage = Path.Combine(
-            repoRoot,
-            "samples",
-            "FabricLift.AppHost",
-            "bin",
-            configuration,
-            testOutput.Name,
-            "GuestPackage"
+        Assert.IsTrue(
+            File.Exists(exePath),
+            "Missing staged GuestService/Code/FabricLift.Guest.exe."
         );
-        var manifest = Path.Combine(stagedPackage, "ApplicationManifest.xml");
-        var guestExecutable = Path.Combine(
-            stagedPackage,
-            "GuestService",
-            "Code",
-            "FabricLift.Guest.exe"
+        Assert.IsTrue(
+            File.Exists(dllPath),
+            "Missing staged GuestService/Code/FabricLift.Guest.dll."
         );
-        if (!File.Exists(manifest) || !File.Exists(guestExecutable))
+
+        var exeHeader = new byte[2];
+        using (var stream = File.OpenRead(exePath))
         {
-            throw new InvalidOperationException(
-                $"Staged sample GuestPackage was not found at '{stagedPackage}'."
-            );
+            Assert.AreEqual(2, stream.Read(exeHeader, 0, 2));
         }
 
-        return stagedPackage;
+        Assert.AreEqual((byte)'M', exeHeader[0]);
+        Assert.AreEqual((byte)'Z', exeHeader[1]);
+        Assert.IsTrue(new FileInfo(dllPath).Length > 0);
+
+        var escapedPkg = packagePath.Replace("'", "''", StringComparison.Ordinal);
+        var escapedUnstaged = unstagedSource.Replace("'", "''", StringComparison.Ordinal);
+        var escapedPlacement = placementOverride.Replace("'", "''", StringComparison.Ordinal);
+        var script = $$"""
+            $ErrorActionPreference = 'Stop'
+            Set-StrictMode -Version 2.0
+            . (Join-Path $PWD 'FabricLift.Common.ps1')
+            . (Join-Path $PWD 'FabricLift.Bundle.ps1')
+            . (Join-Path $PWD 'FabricLift.Operations.ps1')
+            $install = Resolve-FabricLiftSdkInstall
+            Import-Module -Name (Join-Path $install.CodePath 'ServiceFabric.psd1') -Force
+            $unstagedValid = $false
+            try {
+                $unstagedValid = [bool](Test-ServiceFabricApplicationPackage -ApplicationPackagePath '{{escapedUnstaged}}')
+            } catch {
+                $unstagedValid = $false
+            }
+            $pkg = '{{escapedPkg}}'
+            $stagedValid = [bool](Test-ServiceFabricApplicationPackage -ApplicationPackagePath $pkg `
+                -ApplicationParameter @{ GuestPlacement = '{{escapedPlacement}}' })
+            $identity = Get-FabricLiftApplicationManifestIdentity $pkg
+            $manifest = Read-FabricLiftXmlFile (Join-Path $pkg 'ApplicationManifest.xml')
+            $manifestHash = Get-FabricLiftProvisionedManifestHash $manifest 'ApplicationManifestType' $install.CodePath
+            $resolved = Resolve-FabricLiftPackageParameters $identity @{ GuestPlacement = '{{escapedPlacement}}' }
+            $paramHash = Get-FabricLiftParameterHash $resolved
+            $treeHash = Get-FabricLiftDirectoryHash $pkg
+            [Console]::Out.Write((ConvertTo-Json @{
+                unstagedValid = $unstagedValid
+                stagedValid = $stagedValid
+                treeHash = $treeHash
+                manifestHash = $manifestHash
+                paramHash = $paramHash
+            } -Compress))
+            """;
+
+        var result = harness.RunIsolatedScript(script);
+        Assert.AreEqual(0, result.ExitCode, result.Stderr);
+        using var doc = JsonDocument.Parse(result.Stdout);
+        Assert.IsFalse(
+            doc.RootElement.GetProperty("unstagedValid").GetBoolean(),
+            "Unstaged ApplicationPackageRoot without GuestService must fail native validation."
+        );
+        Assert.IsTrue(
+            doc.RootElement.GetProperty("stagedValid").GetBoolean(),
+            "Officially packaged application must pass native validation with its parameter."
+        );
+        var treeHash = doc.RootElement.GetProperty("treeHash").GetString()!;
+        var packageManifest = XDocument.Load(appManifest);
+        var typeName = (string)packageManifest.Root!.Attribute("ApplicationTypeName")!;
+        var typeVersion = (string)packageManifest.Root.Attribute("ApplicationTypeVersion")!;
+        Assert.AreEqual(expectedType, typeName);
+        Assert.AreEqual("1.0.0", typeVersion);
+
+        return new SampleReceipt(
+            treeHash,
+            typeName,
+            typeVersion,
+            treeHash,
+            doc.RootElement.GetProperty("manifestHash").GetString()!,
+            doc.RootElement.GetProperty("paramHash").GetString()!
+        );
+    }
+
+    private static async Task InvokeOfficialPackageAsync(string projectPath, string output)
+    {
+        var start = new ProcessStartInfo("dotnet")
+        {
+            WorkingDirectory = Path.GetDirectoryName(projectPath),
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (
+            var argument in new[]
+            {
+                "msbuild",
+                projectPath,
+                "-restore",
+                "-t:Package",
+                "-noAutoResponse",
+                "-maxCpuCount:1",
+                "-nodeReuse:false",
+                "-p:UseSharedCompilation=false",
+                "-p:Platform=x64",
+                "-p:AddCorrelationIds=false",
+                "-p:Configuration=Release",
+                $"-p:PackageLocation={output}",
+            }
+        )
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        using var process =
+            Process.Start(start) ?? throw new InvalidOperationException("dotnet did not start.");
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            process.Kill(entireProcessTree: true);
+            throw new TimeoutException("Official Service Fabric Package timed out.");
+        }
+
+        var outputText = await stdout.ConfigureAwait(false);
+        var errorText = await stderr.ConfigureAwait(false);
+        Assert.AreEqual(
+            0,
+            process.ExitCode,
+            $"Official Service Fabric Package failed.{Environment.NewLine}{outputText}{errorText}"
+        );
     }
 
     private static string[] ReadNodeTypePlacementProperties(
@@ -144,13 +353,16 @@ public sealed class FabricLiftSampleValidationTests
         return [.. defined, "NodeName"];
     }
 
-    private static string ReadSampleGuestPlacementPropertyName(string repoRoot)
+    private static string ReadSampleGuestPlacementPropertyName(
+        string repoRoot,
+        string projectFolder
+    )
     {
         var manifestPath = Path.Combine(
             repoRoot,
             "samples",
-            "FabricLift.AppHost",
-            "GuestPackage",
+            projectFolder,
+            "ApplicationPackageRoot",
             "ApplicationManifest.xml"
         );
         var doc = XDocument.Load(manifestPath);
@@ -167,4 +379,13 @@ public sealed class FabricLiftSampleValidationTests
                 .Attribute("DefaultValue")!;
         return Regex.Match(defaultConstraint, @"^\s*([A-Za-z0-9_]+)\s*==").Groups[1].Value;
     }
+
+    private sealed record SampleReceipt(
+        string PackageSha256,
+        string TypeName,
+        string TypeVersion,
+        string TreeSha256,
+        string ManifestSha256,
+        string ParametersSha256
+    );
 }

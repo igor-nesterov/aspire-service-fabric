@@ -14,12 +14,18 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
 $repo = Split-Path $PSScriptRoot
-$packageName = 'ServiceFabric.Aspire.Hosting.17.0.1-preview.1.nupkg'
+$version = '17.0.1-preview.2'
+$packageName = "ServiceFabric.Aspire.Hosting.$version.nupkg"
 if (-not $PackagePath) {
     $PackagePath = Join-Path $repo "artifacts/lifecycle-candidate/$packageName"
 }
-$appName = 'fabric:/FabricLiftGuest'
-$serviceName = "$appName/Guest"
+$applications = @(
+    @{ resource = 'guest'; uri = 'fabric:/FabricLiftGuest'; type = 'FabricLiftGuestType'
+       service = 'Guest'; serviceType = 'GuestType'; nodeType = 'StatelessApi' },
+    @{ resource = 'second'; uri = 'fabric:/FabricLiftSecond'; type = 'FabricLiftSecondType'
+       service = 'Guest'; serviceType = 'GuestType'; nodeType = 'StatelessWorker' }
+)
+$samples = Join-Path $repo 'samples'
 $registryKey = 'HKLM:/SOFTWARE/Microsoft/Service Fabric'
 $module = Join-Path $env:ProgramFiles 'Microsoft Service Fabric/bin/Fabric/Fabric.Code/ServiceFabric.psd1'
 $types = @('Stateful', 'StatelessApi', 'StatelessApi', 'StatelessWorker')
@@ -104,6 +110,93 @@ function Invoke-LocalBuild([string[]] $Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "dotnet $($Arguments[0]) failed ($LASTEXITCODE)." }
 }
 
+function Invoke-WindowsPowerShell([string] $Script) {
+    $powershell = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Script))
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $powershell
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    foreach ($argument in '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) {
+        $start.ArgumentList.Add($argument)
+    }
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $start
+    try {
+        $null = $process.Start()
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            $process.Kill($true)
+            throw 'Offline native package validation timed out.'
+        }
+        [Threading.Tasks.Task]::WaitAll($stdout, $stderr)
+        if ($process.ExitCode -ne 0) {
+            throw "Offline native package validation failed ($($process.ExitCode)): $($stderr.Result)"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($stdout.Result)) {
+            Write-Host $stdout.Result.Trim()
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Invoke-BuildOnlyPackageValidation {
+    $checks = @(
+        @{ project = 'FabricLift.GuestApp/FabricLift.GuestApp.sfproj';
+           output = 'guest package'; type = 'FabricLiftGuestType';
+           placement = 'NodeTypeName == StatelessApi' },
+        @{ project = 'FabricLift.SecondApp/FabricLift.SecondApp.sfproj';
+           output = 'second package'; type = 'FabricLiftSecondType';
+           placement = 'NodeTypeName == StatelessWorker' }
+    )
+    $privateRoot = Join-Path $scratch 'private package output'
+    $null = New-Item -Path $privateRoot -ItemType Directory
+    foreach ($check in $checks) {
+        $project = Join-Path $samples $check.project
+        $output = Join-Path $privateRoot $check.output
+        if (Test-Path -LiteralPath $output) { throw 'Fresh private PackageLocation already exists.' }
+        $sourcePackage = Join-Path (Split-Path $project) 'pkg/Release'
+        if (Test-Path -LiteralPath $sourcePackage) {
+            throw 'Source pkg/Release must stay untouched by offline validation.'
+        }
+        Invoke-LocalBuild @(
+            'msbuild', $project, '-restore', '-t:Package', '-noAutoResponse',
+            '-maxCpuCount:1', '-nodeReuse:false', '-p:UseSharedCompilation=false',
+            '-p:Platform=x64', '-p:AddCorrelationIds=false', '-p:Configuration=Release',
+            "-p:PackageLocation=$output"
+        )
+        if (-not (Test-Path -LiteralPath (Join-Path $output 'ApplicationManifest.xml') -PathType Leaf) -or
+            -not (Test-Path -LiteralPath (Join-Path $output 'GuestService/ServiceManifest.xml') -PathType Leaf) -or
+            -not (Test-Path -LiteralPath (Join-Path $output 'GuestService/Code/FabricLift.Guest.exe') -PathType Leaf) -or
+            -not (Test-Path -LiteralPath (Join-Path $output 'GuestService/Code/FabricLift.Guest.dll') -PathType Leaf)) {
+            throw "Official Package target omitted required files for $($check.project)."
+        }
+        $manifest = [xml](Get-Content -LiteralPath (Join-Path $output 'ApplicationManifest.xml') -Raw)
+        if ($manifest.ApplicationManifest.ApplicationTypeName -cne $check.type -or
+            $manifest.ApplicationManifest.ApplicationTypeVersion -cne '1.0.0' -or
+            (Test-Path -LiteralPath $sourcePackage)) {
+            throw "Package identity or output isolation differs for $($check.project)."
+        }
+
+        $escapedOutput = $output.Replace("'", "''")
+        $escapedPlacement = $check.placement.Replace("'", "''")
+        $escapedModule = $module.Replace("'", "''")
+        Invoke-WindowsPowerShell @"
+Import-Module -Name '$escapedModule' -Force
+`$valid = [bool](Test-ServiceFabricApplicationPackage ``
+    -ApplicationPackagePath '$escapedOutput' ``
+    -ApplicationParameter @{ GuestPlacement = '$escapedPlacement' })
+if (-not `$valid) { throw 'Native package validation rejected $($check.project).' }
+'Validated $($check.type) 1.0.0 with $escapedPlacement.'
+"@
+    }
+    Write-Host 'Official Package target created and natively validated both sfproj applications offline.'
+}
+
 function Get-PackageDllHash([string] $Path) {
     $archive = [IO.Compression.ZipFile]::OpenRead($Path)
     try {
@@ -145,43 +238,72 @@ function Assert-Snapshots($Latest, $Nodes, [bool] $Fresh) {
         }
     }
     if ($Fresh) {
-        $guest = $Latest['guest']
-        if ($guest.kind -cne 'Service Fabric application' -or $guest.properties['Application'] -cne $appName -or
-            $guest.properties['Health'] -cne 'Ok' -or $guest.properties['Ready replicas'] -cne '1' -or
-            $guest.properties['Placed replicas'] -cne '1') { throw 'Aspire guest snapshot mismatch.' }
+        foreach ($app in $applications) {
+            $snapshot = $Latest[$app.resource]
+            if ($snapshot.kind -cne 'Service Fabric application' -or $snapshot.properties['Application'] -cne $app.uri -or
+                $snapshot.properties['Health'] -cne 'Ok' -or $snapshot.properties['Ready replicas'] -cne '1' -or
+                $snapshot.properties['Placed replicas'] -cne '1') { throw "Aspire '$($app.resource)' snapshot mismatch." }
+        }
+    }
+}
+
+function Get-FreshApplicationIdentity($App, $Nodes, $Latest, $Records, $Proof) {
+    $appName = $App.uri
+    if ((Get-ServiceFabricApplicationHealth -ApplicationName $appName -TimeoutSec 10).AggregatedHealthState -ne 'Ok') {
+        throw "Native '$($App.resource)' application is not healthy."
+    }
+    $services = @(Get-ServiceFabricService -ApplicationName $appName -TimeoutSec 10)
+    if ($services.Count -ne 1 -or $services[0].HealthState -ne 'Ok') {
+        throw "Expected one healthy native service for '$($App.resource)'."
+    }
+    $serviceName = [string] $services[0].ServiceName
+    if ($serviceName -cne "$appName/$($App.service)" -or
+        $services[0].ServiceTypeName -cne $App.serviceType) {
+        throw "Native '$($App.resource)' service identity mismatch."
+    }
+    $desc = Get-ServiceFabricServiceDescription -ServiceName $serviceName -TimeoutSec 10
+    if ($desc.PlacementConstraints -cne "NodeTypeName == $($App.nodeType)" -or $desc.InstanceCount -ne 1) {
+        throw "Placement parameter for '$($App.resource)' was not applied."
+    }
+    $partitions = @(Get-ServiceFabricPartition -ServiceName $serviceName -TimeoutSec 10)
+    if ($partitions.Count -ne 1) { throw "Expected one partition for '$($App.resource)'." }
+    $partitionId = $partitions[0].PartitionInformation.Id
+    $replicas = @(Get-ServiceFabricReplica -PartitionId $partitionId -TimeoutSec 10)
+    if ($replicas.Count -ne 1 -or $replicas[0].ReplicaStatus -ne 'Ready' -or
+        $replicas[0].HealthState -ne 'Ok' -or
+        $replicas[0].NodeName -cnotin @($Nodes | Where-Object type -CEQ $App.nodeType | ForEach-Object name)) {
+        throw "Native '$($App.resource)' is not Ready/Ok on an eligible node."
+    }
+    $replica = $replicas[0]
+    if ($Latest[$App.resource].properties['Placement'] -cne "$serviceName @ $($replica.NodeName)") {
+        throw 'Aspire and native replica placement differ.'
+    }
+    $matches = @($Records | Where-Object { $_.content.applicationName -ceq $appName })
+    if ($matches.Count -ne 1) { throw "Expected one deployment record for '$($App.resource)'." }
+    $record = $matches[0].content
+    if ($record.completed -ne $true -or $record.manifestSha256 -cne $Proof.manifestSha256 -or
+        $record.applicationType -cne $App.type -or $record.applicationTypeVersion -cne '1.0.0' -or
+        -not $record.nativeApplicationId -or -not $record.nativeRegistrationId -or -not $record.nativeInstanceFileId) {
+        throw "Deployment record for '$($App.resource)' is incomplete."
+    }
+    [ordered]@{
+        deploymentSha256 = $matches[0].sha256
+        app = "$appName|$($App.type)|1.0.0"
+        service = $serviceName
+        nativeAppId = $record.nativeApplicationId
+        partitionId = [string] $partitionId
     }
 }
 
 function Get-FreshIdentity($Nodes, $Latest) {
     $inventory = Get-NativeInventory
-    if ($inventory.apps.Count -ne 1 -or $inventory.apps[0] -cne "$appName|FabricLiftGuestType|1.0.0" -or
-        $inventory.types.Count -ne 1 -or $inventory.types[0] -cne 'FabricLiftGuestType|1.0.0') {
-        throw 'Native guest app/type inventory mismatch.'
+    if ($inventory.apps.Count -ne $applications.Count -or $inventory.types.Count -ne $applications.Count) {
+        throw 'Native app/type inventory count mismatch.'
     }
-    if ((Get-ServiceFabricApplicationHealth -ApplicationName $appName -TimeoutSec 10).AggregatedHealthState -ne 'Ok') {
-        throw 'Native guest application is not healthy.'
-    }
-    $services = @(Get-ServiceFabricService -ApplicationName $appName -TimeoutSec 10)
-    if ($services.Count -ne 1 -or [string] $services[0].ServiceName -cne $serviceName -or
-        $services[0].ServiceTypeName -cne 'GuestType' -or $services[0].HealthState -ne 'Ok') {
-        throw 'Native guest service identity or health mismatch.'
-    }
-    $desc = Get-ServiceFabricServiceDescription -ServiceName $serviceName -TimeoutSec 10
-    if ($desc.PlacementConstraints -cne 'NodeTypeName == StatelessApi' -or $desc.InstanceCount -ne 1) {
-        throw 'Guest placement parameter was not applied.'
-    }
-    $partitions = @(Get-ServiceFabricPartition -ServiceName $serviceName -TimeoutSec 10)
-    if ($partitions.Count -ne 1) { throw 'Expected exactly one guest partition.' }
-    $partitionId = $partitions[0].PartitionInformation.Id
-    $replicas = @(Get-ServiceFabricReplica -PartitionId $partitionId -TimeoutSec 10)
-    if ($replicas.Count -ne 1 -or $replicas[0].ReplicaStatus -ne 'Ready' -or
-        $replicas[0].HealthState -ne 'Ok' -or
-        $replicas[0].NodeName -cnotin @($Nodes | Where-Object type -CEQ 'StatelessApi' | ForEach-Object name)) {
-        throw 'Native guest is not Ready/Ok on an eligible API node.'
-    }
-    $replica = $replicas[0]
-    if ($Latest['guest'].properties['Placement'] -cne "$serviceName @ $($replica.NodeName)") {
-        throw 'Aspire and native replica placement differ.'
+    foreach ($app in $applications) {
+        if ("$($app.uri)|$($app.type)|1.0.0" -cnotin $inventory.apps -or "$($app.type)|1.0.0" -cnotin $inventory.types) {
+            throw "Native app/type identity mismatch for '$($app.resource)'."
+        }
     }
     # Placement must agree within each run, but is not part of restart identity.
     $manifest = Get-ServiceFabricClusterManifest -TimeoutSec 10
@@ -196,25 +318,19 @@ function Get-FreshIdentity($Nodes, $Latest) {
     $proof = Get-Content -LiteralPath $ownership -Raw | ConvertFrom-Json
     if ($proof.generation -cne $generation -or $proof.dataRoot -cne $runtime.FabricDataRoot -or
         $proof.logRoot -cne $runtime.FabricLogRoot) { throw 'Fresh ownership marker does not match registered roots.' }
-    $records = @(Get-ChildItem -LiteralPath (Join-Path $dedicatedPath "work\FabricLiftGenerations\$generation\Deployments") -File -Filter '*.json')
-    if ($records.Count -ne 1) { throw 'Expected exactly one FabricLift deployment record.' }
-    $record = Get-Content -LiteralPath $records[0].FullName -Raw | ConvertFrom-Json
-    if ($record.completed -ne $true -or $record.applicationName -cne $appName -or
-        $record.manifestSha256 -cne $proof.manifestSha256 -or -not $record.nativeApplicationId -or
-        -not $record.nativeRegistrationId -or -not $record.nativeInstanceFileId) {
-        throw 'Guest deployment record is incomplete.'
-    }
+    $records = @(Get-ChildItem -LiteralPath (Join-Path $dedicatedPath "work\FabricLiftGenerations\$generation\Deployments") -File -Filter '*.json' |
+        ForEach-Object {
+            @{ content = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
+               sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash }
+        })
+    if ($records.Count -ne $applications.Count) { throw 'Deployment record count mismatch.' }
     [ordered]@{
         generationId = $generation
         dataRoot = $runtime.FabricDataRoot
         logRoot = $runtime.FabricLogRoot
         manifestSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($manifest)))
         ownershipSha256 = (Get-FileHash -LiteralPath $ownership).Hash
-        deploymentSha256 = (Get-FileHash -LiteralPath $records[0].FullName).Hash
-        app = $inventory.apps[0]
-        service = $serviceName
-        nativeAppId = $record.nativeApplicationId
-        partitionId = [string] $partitionId
+        applications = @($applications | ForEach-Object { Get-FreshApplicationIdentity $_ $Nodes $Latest $records $proof })
     }
 }
 
@@ -237,7 +353,7 @@ function Invoke-AppHost([bool] $Fresh) {
         $start.WorkingDirectory = $scratch
         $start.ArgumentList.Add($appDll)
         if ($Fresh) {
-            foreach ($arg in '--fresh', $dedicatedPath, $guestPackage) { $start.ArgumentList.Add($arg) }
+            foreach ($arg in '--fresh', $dedicatedPath, $samples) { $start.ArgumentList.Add($arg) }
         }
         foreach ($name in @($start.Environment.Keys)) {
             if ($name -match '^(ASPIRE|DASHBOARD|ASPNETCORE|DOTNET_|FabricLift|OTEL_|Kestrel|Logging|DCP|URLS$|HTTPS?_PORTS$)') {
@@ -251,14 +367,14 @@ function Invoke-AppHost([bool] $Fresh) {
         $started = $proc.Start()
         if (-not $started) { throw 'AppHost failed to start.' }
         # Drain silently: Aspire output may include browser login tokens.
-        $stderr = $proc.StandardError.ReadToEndAsync()
+        $stderr = $proc.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $line = $proc.StandardOutput.ReadLineAsync()
         $latest = @{}
         $expected = @('fabric') + @($types | ForEach-Object -Begin { $i = 0 } -Process {
             $i++
             "fabric-node-$i | $_"
         })
-        if ($Fresh) { $expected += 'guest' }
+        if ($Fresh) { $expected += @($applications | ForEach-Object { $_.resource }) }
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         while ($deadline.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
             if ($proc.HasExited) { throw "AppHost exited early ($($proc.ExitCode)); raw logs suppressed." }
@@ -316,6 +432,8 @@ if ($Mode -ne 'Fresh' -and ($DedicatedRoot -or $DedicatedComputerName)) {
 if ($Mode -eq 'Fresh') {
     $dedicatedPath = Assert-FreshGuard
     if (-not $PSBoundParameters.ContainsKey('TimeoutSeconds')) { $TimeoutSeconds = 1900 }
+} elseif ($Mode -eq 'BuildOnly' -and -not $PSBoundParameters.ContainsKey('TimeoutSeconds')) {
+    $TimeoutSeconds = 1500
 }
 if (-not (Test-Path -LiteralPath $PackagePath -PathType Leaf)) {
     throw 'Candidate package not found. Build and pack it or supply -PackagePath.'
@@ -329,10 +447,6 @@ if ($PackageSha256 -and $packageHash -ine $PackageSha256) {
 $bundle = Join-Path $HOME '.aspire/bundle'
 $dashboard = Join-Path $bundle 'dashboard/Aspire.Dashboard.exe'
 $dcp = Join-Path $bundle 'dcp'
-if (-not (Test-Path -LiteralPath $dashboard -PathType Leaf) -or
-    -not (Test-Path -LiteralPath (Join-Path $dcp 'dcp.exe') -PathType Leaf)) {
-    throw 'Install the Aspire 17 CLI bundle before running this fixture.'
-}
 $scratch = Join-Path $repo "artifacts/fabriclift-integration/$([guid]::NewGuid().ToString('N'))"
 $projectDir = Join-Path $scratch 'FabricLift.Integration.AppHost'
 $null = New-Item -Path $projectDir -ItemType Directory
@@ -372,8 +486,8 @@ $nugetConfig = Join-Path $scratch 'NuGet.Config'
 $restoreOptions = @('--configfile', $nugetConfig, '--packages', $cache, '--no-http-cache', '-p:NuGetAudit=false')
 Invoke-LocalBuild (@('restore', $project) + $restoreOptions)
 $assets = Get-Content -LiteralPath (Join-Path $projectDir 'obj/project.assets.json') -Raw | ConvertFrom-Json -AsHashtable
-$library = $assets.libraries['ServiceFabric.Aspire.Hosting/17.0.1-preview.1']
-$restored = Join-Path $cache 'servicefabric.aspire.hosting/17.0.1-preview.1'
+$library = $assets.libraries["ServiceFabric.Aspire.Hosting/$version"]
+$restored = Join-Path $cache "servicefabric.aspire.hosting/$version"
 $restoredPackage = Join-Path $restored $packageName.ToLowerInvariant()
 $restoredDll = Join-Path $restored 'lib/net10.0/ServiceFabric.Aspire.Hosting.dll'
 if ($null -eq $library -or $library.type -cne 'package' -or $library.sha512 -cne $packageSha512 -or
@@ -390,6 +504,14 @@ if ((Get-FileHash -LiteralPath (Join-Path $output 'ServiceFabric.Aspire.Hosting.
     throw 'Consumer runtime assembly differs from candidate.'
 }
 Write-Host "Package SHA-256 $packageHash; NuGet SHA-512 verified; consumer DLL SHA-256 $candidateDllSha"
+if ($Mode -eq 'BuildOnly') {
+    Invoke-BuildOnlyPackageValidation
+    return
+}
+if (-not (Test-Path -LiteralPath $dashboard -PathType Leaf) -or
+    -not (Test-Path -LiteralPath (Join-Path $dcp 'dcp.exe') -PathType Leaf)) {
+    throw 'Install the Aspire 17 CLI bundle before running this fixture.'
+}
 if ($Mode -eq 'Observe') {
     Import-Module $module
     $before = Get-NativeInventory | ConvertTo-Json -Compress
@@ -405,24 +527,6 @@ if ($Mode -eq 'Observe') {
     return
 }
 
-$guestProjectDir = Join-Path $scratch 'Guest'
-$null = New-Item -Path $guestProjectDir -ItemType Directory
-Copy-Item -Path (Join-Path $repo 'samples/FabricLift.Guest/*.cs*') -Destination $guestProjectDir
-$guestProject = Join-Path $guestProjectDir 'FabricLift.Guest.csproj'
-$guestPackage = Join-Path $scratch 'GuestPackage'
-Copy-Item -LiteralPath (Join-Path $repo 'samples/FabricLift.AppHost/GuestPackage') -Destination $guestPackage -Recurse
-$guestCode = Join-Path $guestPackage 'GuestService/Code'
-Invoke-LocalBuild (@('restore', $guestProject) + $restoreOptions)
-Invoke-LocalBuild @('build', $guestProject, '-c', 'Release', '--no-restore', '-o', $guestCode)
-if (-not (Test-Path -LiteralPath (Join-Path $guestCode 'FabricLift.Guest.exe') -PathType Leaf)) {
-    throw 'Staged guest executable is missing.'
-}
-$windowsPS = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
-& $windowsPS -NoProfile -NonInteractive -ExecutionPolicy Bypass `
-    -File (Join-Path $PSScriptRoot 'FabricLift.Integration.AppHost/Test-GuestPackage.ps1') $guestPackage
-if ($LASTEXITCODE -ne 0) { throw "Staged guest failed SDK validation ($LASTEXITCODE)." }
-Write-Host 'SDK validated staged guest and StatelessApi placement parameter.'
-if ($Mode -eq 'BuildOnly') { return }
 $dedicatedPath = Assert-FreshGuard
 $acl = [Security.AccessControl.DirectorySecurity]::new()
 $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
@@ -433,4 +537,4 @@ Write-Host "First $first"
 $second = Invoke-AppHost $true | ConvertTo-Json -Depth 6 -Compress
 Write-Host "Rerun $second"
 if ($first -cne $second) { throw 'Cluster/application ownership, native identity, or topology changed on restart.' }
-Write-Host 'Fresh and reuse verified. Cluster, application and evidence intentionally retained.'
+Write-Host 'Fresh and reuse verified. Cluster, applications and evidence intentionally retained.'

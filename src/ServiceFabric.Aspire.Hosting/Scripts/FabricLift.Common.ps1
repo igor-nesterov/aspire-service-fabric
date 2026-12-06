@@ -45,7 +45,7 @@ function Read-FabricLiftRequest {
     }
 
     $operation = Get-FabricLiftProperty $request 'operation'
-    if (@('observe', 'bundle', 'fresh', 'deploy') -notcontains $operation) {
+    if (@('observe', 'bundle', 'fresh', 'deploy', 'validate') -notcontains $operation) {
         throw (New-FabricLiftSafeException 'Operation is not supported.')
     }
 
@@ -774,35 +774,47 @@ function Get-FabricLiftManifestDefaults {
     return $defaults
 }
 
-function Get-FabricLiftPackageFiles {
+function Get-FabricLiftPackageItems {
     param([string] $Path)
+    Assert-FabricLiftNoReparsePath $Path 'packagePath'
     foreach ($item in Get-ChildItem -LiteralPath $Path -Force) {
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw (New-FabricLiftSafeException 'Application package contains a reparse point.')
         }
-        if ($item.PSIsContainer) {
-            Get-FabricLiftPackageFiles $item.FullName
-        } else {
-            $item
-        }
+        $item
+        if ($item.PSIsContainer) { Get-FabricLiftPackageItems $item.FullName }
     }
 }
 
 function Get-FabricLiftDirectoryHash {
     param(
         [Parameter(Mandatory = $true)] [string] $Path,
-        [string[]] $ExcludeRelativePaths = @()
+        [string] $LegacySourcePinHash
     )
     Assert-FabricLiftNoReparsePath $Path 'packagePath'
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $root = $Path.TrimEnd('\') + '\'
-        $files = @(Get-FabricLiftPackageFiles $Path | Sort-Object FullName)
-        foreach ($file in $files) {
+        $files = @(
+            Get-FabricLiftPackageItems $Path | Where-Object { -not $_.PSIsContainer }
+            if ($LegacySourcePinHash) {
+                # Historical receipts hashed this generated file in normal path order.
+                $pinPath = Join-Path $Path 'FabricLiftSourcePin.json'
+                if (Test-Path -LiteralPath $pinPath) {
+                    throw (New-FabricLiftSafeException 'Application archive occupies the historical extraction pin path.')
+                }
+                [IO.FileInfo]::new($pinPath)
+            }
+        )
+        foreach ($file in ($files | Sort-Object FullName)) {
             $relative = $file.FullName.Substring($root.Length).Replace('\', '/')
-            if ($ExcludeRelativePaths -contains $relative) { continue }
-            $relativeBytes = [Text.Encoding]::UTF8.GetBytes(
-                "$($relative.Length):$relative$(Get-FabricLiftHash $file.FullName)")
+            $fileHash = if ($LegacySourcePinHash -and $file.FullName -ceq $pinPath) {
+                $LegacySourcePinHash
+            } else {
+                Assert-FabricLiftNoReparsePath $file.FullName 'packagePath'
+                Get-FabricLiftHash $file.FullName
+            }
+            $relativeBytes = [Text.Encoding]::UTF8.GetBytes("$($relative.Length):$relative$fileHash")
             $sha.TransformBlock($relativeBytes, 0, $relativeBytes.Length, $null, 0) > $null
         }
         $sha.TransformFinalBlock([byte[]]@(), 0, 0)
@@ -812,30 +824,91 @@ function Get-FabricLiftDirectoryHash {
     }
 }
 
+function Copy-FabricLiftPackageFile {
+    param([string] $Source, [string] $Destination)
+    Assert-FabricLiftNoReparsePath $Source 'packagePath'
+    $inputFile = [IO.File]::OpenRead($Source)
+    try {
+        $output = [IO.File]::Open($Destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $inputFile.CopyTo($output) } finally { $output.Dispose() }
+    } finally {
+        $inputFile.Dispose()
+    }
+}
+
+function Copy-FabricLiftPackageSnapshot {
+    param($PackagePath, [string] $SnapshotRoot)
+    $source = Resolve-FabricLiftLocalPath $PackagePath 'packagePath' -MustExist
+    $directory = Test-Path -LiteralPath $source -PathType Container
+    if ($directory -and (Test-FabricLiftPathContains $source $SnapshotRoot)) {
+        throw (New-FabricLiftSafeException 'Private staging cannot be inside the source package.')
+    }
+    if (-not $directory -and [IO.Path]::GetExtension($source) -cne '.sfpkg') {
+        throw (New-FabricLiftSafeException 'packagePath must be a directory or an .sfpkg file.')
+    }
+    Assert-FabricLiftNoReparsePath $SnapshotRoot 'private staging path'
+    [void](New-Item -ItemType Directory -Path $SnapshotRoot)
+    if ($directory) {
+        $target = Join-Path $SnapshotRoot 'package'
+        $before = Get-FabricLiftDirectoryHash $source
+        [void][IO.Directory]::CreateDirectory($target)
+        foreach ($item in Get-FabricLiftPackageItems $source) {
+            $destination = Join-Path $target $item.FullName.Substring($source.Length + 1)
+            if ($item.PSIsContainer) {
+                [void][IO.Directory]::CreateDirectory($destination)
+            } else {
+                Copy-FabricLiftPackageFile $item.FullName $destination
+            }
+        }
+        $copied = Get-FabricLiftDirectoryHash $target
+        $after = Get-FabricLiftDirectoryHash $source
+    } else {
+        $target = Join-Path $SnapshotRoot 'package.sfpkg'
+        $before = Get-FabricLiftHash $source
+        Copy-FabricLiftPackageFile $source $target
+        $copied = Get-FabricLiftHash $target
+        Assert-FabricLiftNoReparsePath $source 'packagePath'
+        $after = Get-FabricLiftHash $source
+    }
+    if ($copied -cne $before -or $after -cne $before) {
+        throw (New-FabricLiftSafeException 'Application package changed during snapshot copy.')
+    }
+    [pscustomobject]@{ Path = $target; Hash = $copied }
+}
+
+function ConvertTo-FabricLiftSourcePinJson {
+    param([string] $ArchiveHash, [string] $ExtractedHash)
+    return ConvertTo-FabricLiftJson ([pscustomobject][ordered]@{
+        archiveSha256 = $ArchiveHash
+        extractedSha256 = $ExtractedHash
+    })
+}
+
 function Expand-FabricLiftApplicationPackage {
     param([string] $PackagePath, [string] $WorkRoot)
     $path = Resolve-FabricLiftLocalPath $PackagePath 'packagePath' -MustExist
     if (Test-Path -LiteralPath $path -PathType Container) {
-        return [pscustomobject]@{ Path = $path; Hash = (Get-FabricLiftDirectoryHash $path) }
+        $hash = Get-FabricLiftDirectoryHash $path
+        return [pscustomobject]@{ Path = $path; Hash = $hash; TreeHash = $hash; ArchivePath = $null }
     }
     if ([IO.Path]::GetExtension($path) -cne '.sfpkg') {
         throw (New-FabricLiftSafeException 'packagePath must be a directory or an .sfpkg file.')
     }
     $hash = Get-FabricLiftHash $path
     $destination = Join-Path $WorkRoot "FabricLiftPackages\$hash"
-    $sourcePinPath = Join-Path $destination 'FabricLiftSourcePin.json'
+    $sourcePinPath = "$destination.json"
     Assert-FabricLiftNoReparsePath $sourcePinPath 'application extraction path'
     if (Test-Path -LiteralPath $destination) {
         if (-not (Test-Path -LiteralPath $destination -PathType Container)) {
             throw (New-FabricLiftSafeException 'Application extraction destination is not a directory.')
         }
         $sourcePin = Read-FabricLiftJsonObject $sourcePinPath 'Application extraction pin'
-        $actualExtractedHash = Get-FabricLiftDirectoryHash $destination @('FabricLiftSourcePin.json')
+        $actualExtractedHash = Get-FabricLiftDirectoryHash $destination
         if ($null -eq $sourcePin -or [string] $sourcePin.archiveSha256 -cne $hash -or
             [string] $sourcePin.extractedSha256 -cne $actualExtractedHash) {
             throw (New-FabricLiftSafeException 'Existing application extraction differs from its source pin.')
         }
-        return [pscustomobject]@{ Path = $destination; Hash = $hash }
+        return [pscustomobject]@{ Path = $destination; Hash = $hash; TreeHash = $actualExtractedHash; ArchivePath = $path }
     }
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -857,9 +930,6 @@ function Expand-FabricLiftApplicationPackage {
             $target = [IO.Path]::GetFullPath((Join-Path $destination $entryName))
             if (-not (Test-FabricLiftPathContains $destination $target) -and $target -cne $destination) {
                 throw (New-FabricLiftSafeException 'Application archive entry escapes its destination.')
-            }
-            if ($target -ieq $sourcePinPath) {
-                throw (New-FabricLiftSafeException 'Application archive occupies the extraction pin path.')
             }
             Assert-FabricLiftNoReparsePath $target 'application archive entry'
             if ([string]::IsNullOrEmpty($entry.Name)) {
@@ -884,10 +954,20 @@ function Expand-FabricLiftApplicationPackage {
     } finally {
         $archive.Dispose()
     }
-    $extractedHash = Get-FabricLiftDirectoryHash $destination @('FabricLiftSourcePin.json')
-    Write-FabricLiftUtf8File $sourcePinPath (ConvertTo-FabricLiftJson ([pscustomobject][ordered]@{
-        archiveSha256 = $hash
-        extractedSha256 = $extractedHash
-    })) -CreateNew
-    return [pscustomobject]@{ Path = $destination; Hash = $hash }
+    $extractedHash = Get-FabricLiftDirectoryHash $destination
+    Write-FabricLiftUtf8File $sourcePinPath (ConvertTo-FabricLiftSourcePinJson $hash $extractedHash) -CreateNew
+    return [pscustomobject]@{ Path = $destination; Hash = $hash; TreeHash = $extractedHash; ArchivePath = $path }
+}
+
+function Assert-FabricLiftPackageUnchanged {
+    param($Expanded)
+    if ((Get-FabricLiftDirectoryHash $Expanded.Path) -cne $Expanded.TreeHash) {
+        throw (New-FabricLiftSafeException 'Expanded package changed during native validation.')
+    }
+    if ($Expanded.ArchivePath) {
+        Assert-FabricLiftNoReparsePath $Expanded.ArchivePath 'application archive'
+        if ((Get-FabricLiftHash $Expanded.ArchivePath) -cne $Expanded.Hash) {
+            throw (New-FabricLiftSafeException 'Application archive changed during native validation.')
+        }
+    }
 }
