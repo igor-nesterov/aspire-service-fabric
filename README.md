@@ -61,11 +61,18 @@ create a cluster, build application projects, or deploy anything.
 
 On a **disposable Windows development host**, follow the [dedicated host setup](./samples/README.md#prepare-a-dedicated-host)
 first. It covers the supported Service Fabric runtime (**11.3.365.1**), SDK
-(**8.3.365.1**), and protected directories. Run the AppHost elevated. Add the
-following **before** `builder.Build().Run()` in the quickstart above:
+(**8.3.365.1**), and how to prepare a folder for the cluster. The guide uses
+`C:\FL`; you can choose another short, new folder on a fixed local NTFS drive.
+Reserve it for this cluster, keep your source code and existing data elsewhere,
+and use the same three paths on later runs. Observe mode needs none of them.
+
+Run the AppHost elevated. Add this **before** `builder.Build().Run()`:
 
 ```csharp
-cluster.UseDedicatedCluster(@"C:\FL\Work", @"C:\FL\Data", @"C:\FL\Log");
+cluster.UseDedicatedCluster(
+    workRoot: @"C:\FL\Work", // FabricLift's generated configuration and deployment records
+    dataRoot: @"C:\FL\Data", // Service Fabric's cluster and application state
+    logRoot:  @"C:\FL\Log"); // Service Fabric's diagnostic logs
 
 cluster.AddServiceFabricProject(
     "guest", "fabric:/FabricLiftGuest",
