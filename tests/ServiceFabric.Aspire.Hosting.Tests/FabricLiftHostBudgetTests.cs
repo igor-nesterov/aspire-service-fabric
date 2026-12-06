@@ -34,6 +34,14 @@ public sealed class FabricLiftHostBudgetTests
     }
 
     [TestMethod]
+    [TestCategory("Portable")]
+    public void ValidateBudgetUsesTwoMinuteBound()
+    {
+        Assert.AreEqual(TimeSpan.FromMinutes(2), Estimate("validate", recreate: false));
+        Assert.AreEqual(TimeSpan.FromMinutes(2), Estimate("validate", recreate: true));
+    }
+
+    [TestMethod]
     public void OtherOperationsKeepStandardBuildBudget()
     {
         var budget = Estimate("deploy", recreate: false);

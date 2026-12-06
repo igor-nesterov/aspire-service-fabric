@@ -28,7 +28,10 @@ internal static class FabricLiftProtocol
         IReadOnlyDictionary<string, string>? Parameters,
         IReadOnlyDictionary<string, string>? OwnedDeployments,
         string? Overwrite = null,
-        string? GenerationId = null
+        string? GenerationId = null,
+        string? PackageSha256 = null,
+        bool? SnapshotPackage = null,
+        string? PackageTreeSha256 = null
     );
 
     internal sealed record Response(
@@ -38,7 +41,12 @@ internal static class FabricLiftProtocol
         Application?[]? Applications,
         string? ManifestSha256,
         string? BundlePath,
-        string? GenerationId = null
+        string? GenerationId = null,
+        string? PackageSha256 = null,
+        string? PackageTypeName = null,
+        string? PackageTypeVersion = null,
+        string? PackagePath = null,
+        string? PackageTreeSha256 = null
     );
 
     internal sealed record Node(string? Name, string? NodeType, string? Health, string? Status);

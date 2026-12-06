@@ -8,7 +8,5 @@
     <PackageReference Include="MSTest.TestAdapter" />
     <PackageReference Include="MSTest.TestFramework" />
     <ProjectReference Include="../../src/ServiceFabric.Aspire.Hosting/ServiceFabric.Aspire.Hosting.csproj" />
-    <ProjectReference Include="../../samples/FabricLift.AppHost/FabricLift.AppHost.csproj"
-                      ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>

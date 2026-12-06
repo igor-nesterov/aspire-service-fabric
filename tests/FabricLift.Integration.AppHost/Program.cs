@@ -14,18 +14,13 @@ var cluster = builder.AddServiceFabricCluster(
 );
 switch (args)
 {
-    case ["--fresh", var root, var guestPackage]:
+    case ["--fresh", var root, var freshSamples]:
         cluster.UseDedicatedCluster(
             Path.Combine(root, "work"),
             Path.Combine(root, "data"),
             Path.Combine(root, "log")
         );
-        cluster.AddServiceFabricApplication(
-            "guest",
-            "fabric:/FabricLiftGuest",
-            guestPackage,
-            new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == StatelessApi" }
-        );
+        RegisterProjects(cluster, freshSamples);
         break;
     case []:
         break;
@@ -52,6 +47,22 @@ finally
         await stream;
     }
     catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+}
+
+static void RegisterProjects(IResourceBuilder<ServiceFabricClusterResource> cluster, string samples)
+{
+    cluster.AddServiceFabricProject(
+        "guest",
+        "fabric:/FabricLiftGuest",
+        Path.Combine(samples, "FabricLift.GuestApp", "FabricLift.GuestApp.sfproj"),
+        new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == StatelessApi" }
+    );
+    cluster.AddServiceFabricProject(
+        "second",
+        "fabric:/FabricLiftSecond",
+        Path.Combine(samples, "FabricLift.SecondApp", "FabricLift.SecondApp.sfproj"),
+        new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == StatelessWorker" }
+    );
 }
 
 static async Task ReportAsync(ResourceNotificationService notifications, CancellationToken token)

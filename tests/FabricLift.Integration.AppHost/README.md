@@ -1,11 +1,14 @@
 # FabricLift native integration
 
-Run from repository root in PowerShell 7.4+ on Windows. Install .NET 10, the
-Aspire 17 CLI bundle (`$HOME/.aspire/bundle`), and matching native Service Fabric
-runtime/SDK (11.3.365.1 / 8.3.365.1). The runner needs access to nuget.org for
-dependencies; no developer cache or profile setup is needed. It restores the
-candidate from a private local feed into a new packages directory per run,
-without reading or modifying the global packages cache.
+Run from repository root in PowerShell 7.4+ on Windows. Install .NET 10 and
+matching native Service Fabric runtime/SDK (11.3.365.1 / 8.3.365.1). Observe
+and Fresh also require the Aspire 17 CLI bundle (`$HOME/.aspire/bundle`).
+The runner needs access to nuget.org for dependencies; no developer cache or profile setup is needed. It
+restores the candidate from a private local feed into a new packages directory
+per run, without reading or modifying the global packages cache. The sample
+`.sfproj` restore independently resolves
+`Microsoft.VisualStudio.Azure.Fabric.MSBuild` `1.7.9` through normal NuGet
+project restore.
 
 ```powershell
 dotnet build src/ServiceFabric.Aspire.Hosting/ServiceFabric.Aspire.Hosting.csproj -c Release
@@ -13,20 +16,21 @@ dotnet pack src/ServiceFabric.Aspire.Hosting/ServiceFabric.Aspire.Hosting.csproj
 ```
 
 By default the runner tests
-`artifacts/lifecycle-candidate/ServiceFabric.Aspire.Hosting.17.0.1-preview.1.nupkg`.
+`artifacts/lifecycle-candidate/ServiceFabric.Aspire.Hosting.17.0.1-preview.2.nupkg`.
 Use `-PackagePath` for another copy of that package and optionally
 `-PackageSha256` with an independently recorded digest to pin an exact build.
 Without a pin, the runner reports the staged candidate's SHA-256 but does not
 establish provenance. In either case it checks NuGet's SHA-512 against the
 candidate and verifies the restored and runtime DLLs against the archive.
-This runner consumes the supplied locally built `17.0.1-preview.1` package.
+This runner consumes the supplied locally built `17.0.1-preview.2` package.
 It does not validate the published NuGet copy, if one exists.
 
 ```powershell
 # Read-only: existing local native cluster must have exactly the 1/2/1 topology.
 pwsh -NoProfile -File tests/Invoke-FabricLiftIntegration.ps1
 
-# No AppHost or cluster operations: build consumer and SDK-validate guest package.
+# No AppHost or cluster operations: build consumer, run official Package targets,
+# and validate both packages with the installed SDK.
 pwsh -NoProfile -File tests/Invoke-FabricLiftIntegration.ps1 -Mode BuildOnly
 ```
 
@@ -48,14 +52,35 @@ pwsh -NoProfile -File tests/Invoke-FabricLiftIntegration.ps1 -Mode Fresh `
 ```
 
 Fresh lets the package provision 1 Stateful, 2 StatelessApi, and 1 StatelessWorker
-nodes. It stages the sample guest, overrides `GuestPlacement` to
-`NodeTypeName == StatelessApi`, and checks actual registered type, app, service,
-and a Ready/Ok instance on one eligible node. It restarts only the AppHost with
-the same fresh roots, not with `existing` mode. It compares manifest/ownership
-and deployment digests, physical roots and generation ID, app/partition
-identity, and node inventory. Each run
-checks Aspire placement against native placement on an eligible API node;
-the instance may move between eligible nodes on restart.
+nodes. The native integration consumer registers the two genuine `.sfproj`
+applications through `AddServiceFabricProject`, overrides `GuestPlacement` for
+the guest to `NodeTypeName == StatelessApi` and for the second app to
+`NodeTypeName == StatelessWorker`, and checks both native registered types,
+apps, exact `Guest` service names and `GuestType` service types, and Ready/Ok
+instances on eligible nodes. The NuGet-backed producer uses
+`dotnet msbuild` to call the official `Package` target with `-restore` and default
+`configuration=Release`, and supplies a host-owned `PackageLocation`. The
+SDK-hosted `.sfproj` targets `net10.0` and depends on the official NuGet package;
+the referenced service remains a publishable modern SDK project with a real
+`PackageRoot`. Native packaging is verified with a fresh `PackageLocation` that
+contains spaces. Offline package validation runs
+`Test-ServiceFabricApplicationPackage` in 64-bit Windows PowerShell 5.1 with each
+`GuestPlacement` override; it does not require or connect to a cluster.
+
+It restarts only the AppHost with the same fresh roots, not with `existing`
+mode. It compares manifest/ownership and deployment digests, physical roots and
+generation ID, app/partition identity, and node inventory. Each run checks
+Aspire placement against native placement: the guest on an eligible API node,
+the second app on the worker node. The guest instance may move between
+eligible API nodes on restart. Each explicit app
+deployment rerun repackages from source into newly owned output. Partial
+producer output and old image-store content are not trusted for reuse.
+
+Prebuilt-package integration is a separate contract:
+`AddServiceFabricApplication` accepts an already produced and validated package
+and performs no project/publish execution. `AddServiceFabricProject` is the
+source-producer form and therefore trusts the `.sfproj`, referenced service,
+manifests, package reference, and all build/publish hooks.
 
 The runner retains build artifacts under `artifacts/fabriclift-integration/`
 and never removes cluster state. Fresh retains its dedicated cluster and app
@@ -63,7 +88,7 @@ even on failure. Do not upload local bootstrap or manifest files.
 
 ## Separate live lifecycle checks
 
-The Fresh runner deploys one guest and checks reuse. It does not exercise
+The Fresh runner deploys both sfproj applications and checks reuse. It does not exercise
 overwrite or the multi-app Counter scenario. Observe checks notifications,
 not browser rendering. [PR CI](../../.github/workflows/ci.yml) runs portable
 tests only, not this native runner.
