@@ -94,12 +94,12 @@ public sealed class FabricLiftDashboardRecoveryTests
                         KnownResourceStateStyles.Warn
                     );
                     AssertSnapshotState(
-                        latestByResource["fabric-dash-node-1"],
+                        latestByResource["fabric-dash-node-1 | Worker-Role"],
                         KnownResourceStates.Running,
                         KnownResourceStateStyles.Success
                     );
                     AssertSnapshotState(
-                        latestByResource["fabric-dash-node-2"],
+                        latestByResource["fabric-dash-node-2 | Worker-Role"],
                         KnownResourceStates.RuntimeUnhealthy,
                         KnownResourceStateStyles.Warn
                     );
@@ -127,12 +127,12 @@ public sealed class FabricLiftDashboardRecoveryTests
                         KnownResourceStateStyles.Success
                     );
                     AssertSnapshotState(
-                        latestByResource["fabric-dash-node-1"],
+                        latestByResource["fabric-dash-node-1 | Worker-Role"],
                         KnownResourceStates.Running,
                         KnownResourceStateStyles.Success
                     );
                     AssertSnapshotState(
-                        latestByResource["fabric-dash-node-2"],
+                        latestByResource["fabric-dash-node-2 | Worker-Role"],
                         KnownResourceStates.Running,
                         KnownResourceStateStyles.Success
                     );
@@ -165,10 +165,10 @@ public sealed class FabricLiftDashboardRecoveryTests
                 .Single(resource => resource.Name == "fabric-dash");
             var nodeOneResource = model
                 .Resources.OfType<ServiceFabricNodeResource>()
-                .Single(resource => resource.Name == "fabric-dash-node-1");
+                .Single(resource => resource.Name == "fabric-dash-node-1 | Worker-Role");
             var nodeTwoResource = model
                 .Resources.OfType<ServiceFabricNodeResource>()
-                .Single(resource => resource.Name == "fabric-dash-node-2");
+                .Single(resource => resource.Name == "fabric-dash-node-2 | Worker-Role");
             var appResource = model
                 .Resources.OfType<ServiceFabricApplicationResource>()
                 .Single(resource => resource.Name == "guest-app");
@@ -193,6 +193,13 @@ public sealed class FabricLiftDashboardRecoveryTests
                 KnownResourceStateStyles.Success
             );
             Assert.AreEqual("Node-1", ReadProperty(nodeOneEvt.Snapshot, "Observed node"));
+            var nodeOneInitial = nodeOneResource
+                .Annotations.OfType<ResourceSnapshotAnnotation>()
+                .Single()
+                .InitialSnapshot;
+            Assert.IsNotNull(nodeOneInitial.IconName);
+            Assert.AreEqual(nodeOneInitial.IconName, nodeOneEvt.Snapshot.IconName);
+            Assert.AreEqual(nodeOneInitial.IconVariant, nodeOneEvt.Snapshot.IconVariant);
 
             Assert.IsTrue(
                 notifications.TryGetCurrentState(nodeTwoResource.Name, out var nodeTwoEvt)
@@ -204,6 +211,8 @@ public sealed class FabricLiftDashboardRecoveryTests
             );
             Assert.AreEqual("Node-2", ReadProperty(nodeTwoEvt.Snapshot, "Observed node"));
             Assert.AreEqual("Ok", ReadProperty(nodeTwoEvt.Snapshot, "Health"));
+            Assert.AreEqual(nodeOneEvt.Snapshot.IconName, nodeTwoEvt.Snapshot.IconName);
+            Assert.AreEqual(nodeOneEvt.Snapshot.IconVariant, nodeTwoEvt.Snapshot.IconVariant);
 
             Assert.IsTrue(notifications.TryGetCurrentState(appResource.Name, out var appEvt));
             AssertSnapshotState(
@@ -255,10 +264,10 @@ public sealed class FabricLiftDashboardRecoveryTests
         return snapshots.TryGetValue("fabric-dash", out var cluster)
             && cluster.State?.Text == KnownResourceStates.RuntimeUnhealthy
             && ReadProperty(cluster, "Cluster health") == "Warning"
-            && snapshots.TryGetValue("fabric-dash-node-1", out var node1)
+            && snapshots.TryGetValue("fabric-dash-node-1 | Worker-Role", out var node1)
             && node1.State?.Text == KnownResourceStates.Running
             && ReadProperty(node1, "Observed node") == "Node-1"
-            && snapshots.TryGetValue("fabric-dash-node-2", out var node2)
+            && snapshots.TryGetValue("fabric-dash-node-2 | Worker-Role", out var node2)
             && node2.State?.Text == KnownResourceStates.RuntimeUnhealthy
             && ReadProperty(node2, "Observed node") == "Node-2"
             && snapshots.TryGetValue("guest-app", out var app)
@@ -273,9 +282,9 @@ public sealed class FabricLiftDashboardRecoveryTests
         return snapshots.TryGetValue("fabric-dash", out var cluster)
             && cluster.State?.Text == KnownResourceStates.Running
             && ReadProperty(cluster, "Cluster health") == "Ok"
-            && snapshots.TryGetValue("fabric-dash-node-1", out var node1)
+            && snapshots.TryGetValue("fabric-dash-node-1 | Worker-Role", out var node1)
             && node1.State?.Text == KnownResourceStates.Running
-            && snapshots.TryGetValue("fabric-dash-node-2", out var node2)
+            && snapshots.TryGetValue("fabric-dash-node-2 | Worker-Role", out var node2)
             && node2.State?.Text == KnownResourceStates.Running
             && ReadProperty(node2, "Health") == "Ok"
             && snapshots.TryGetValue("guest-app", out var app)
@@ -289,9 +298,9 @@ public sealed class FabricLiftDashboardRecoveryTests
     {
         return snapshots.TryGetValue("fabric-dash", out var cluster)
             && cluster.State?.Text == KnownResourceStates.Running
-            && snapshots.TryGetValue("fabric-dash-node-1", out var node1)
+            && snapshots.TryGetValue("fabric-dash-node-1 | Worker-Role", out var node1)
             && node1.State?.Text == KnownResourceStates.Running
-            && snapshots.TryGetValue("fabric-dash-node-2", out var node2)
+            && snapshots.TryGetValue("fabric-dash-node-2 | Worker-Role", out var node2)
             && node2.State?.Text == KnownResourceStates.Running
             && snapshots.TryGetValue("guest-app", out var app)
             && app.State?.Text == KnownResourceStates.Running

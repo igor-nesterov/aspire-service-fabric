@@ -14,9 +14,9 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
 $repo = Split-Path $PSScriptRoot
-$packageName = 'ServiceFabric.Aspire.Hosting.0.1.0-alpha.2.nupkg'
+$packageName = 'ServiceFabric.Aspire.Hosting.0.1.0-alpha.3.nupkg'
 if (-not $PackagePath) {
-    $PackagePath = Join-Path $repo "artifacts/packages/$packageName"
+    $PackagePath = Join-Path $repo "artifacts/lifecycle-candidate/$packageName"
 }
 $appName = 'fabric:/FabricLiftGuest'
 $serviceName = "$appName/Guest"
@@ -30,6 +30,9 @@ function Assert-FreshGuard {
     }
     if ($DedicatedRoot -notmatch '^[a-zA-Z]:\\') { throw 'Fresh requires a new absolute local root.' }
     $root = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($DedicatedRoot))
+    if ($root -ine $DedicatedRoot -or $root -match '(?:[. ]|~[0-9]+)(?:\\|$)' -or $root.Length -gt 42) {
+        throw 'Fresh requires an exact dedicated root of at most 42 characters (room for \data and the generation).'
+    }
     if ($root -eq [IO.Path]::GetPathRoot($root) -or (Test-Path -LiteralPath $root)) {
         throw 'Fresh root must not exist; no prior test state is adopted.'
     }
@@ -45,7 +48,7 @@ function Assert-FreshGuard {
     }
     $runtime = Get-ItemProperty -LiteralPath $registryKey
     foreach ($key in 'FabricDataRoot', 'FabricLogRoot') {
-        if ($runtime.PSObject.Properties[$key] -and $runtime.$key) {
+        if ($runtime.PSObject.Properties[$key]) {
             throw 'Fresh refused: Service Fabric runtime has registered cluster roots.'
         }
     }
@@ -133,7 +136,7 @@ function Assert-Snapshots($Latest, $Nodes, [bool] $Fresh) {
         $cluster.properties['Observed nodes'] -cne '4') { throw 'Aspire cluster properties mismatch.' }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     for ($i = 0; $i -lt 4; $i++) {
-        $snapshot = $Latest["fabric-node-$($i + 1)"]
+        $snapshot = $Latest["fabric-node-$($i + 1) | $($types[$i])"]
         $nodeName = [string] $snapshot.properties['Observed node']
         $match = @($Nodes | Where-Object { $_.name -ceq $nodeName -and $_.type -ceq $types[$i] })
         if ($snapshot.kind -cne 'Service Fabric node' -or $snapshot.properties['Health'] -cne 'Ok' -or
@@ -182,13 +185,29 @@ function Get-FreshIdentity($Nodes, $Latest) {
     }
     # Placement must agree within each run, but is not part of restart identity.
     $manifest = Get-ServiceFabricClusterManifest -TimeoutSec 10
-    $ownership = Join-Path $dedicatedPath 'data/FabricLiftFreshOwnership.json'
-    $records = @(Get-ChildItem -LiteralPath (Join-Path $dedicatedPath 'work/FabricLiftDeployments') -File -Filter '*.json')
+    $runtime = Get-ItemProperty -LiteralPath $registryKey
+    $generation = Split-Path $runtime.FabricDataRoot -Leaf
+    if ($generation -cnotmatch '\A[a-f0-9]{32}\z' -or
+        $runtime.FabricDataRoot -cne (Join-Path $dedicatedPath "data\$generation") -or
+        $runtime.FabricLogRoot -cne (Join-Path $dedicatedPath "log\$generation")) {
+        throw 'Registered native roots do not match the dedicated generation.'
+    }
+    $ownership = Join-Path $runtime.FabricDataRoot 'FabricLiftFreshOwnership.json'
+    $proof = Get-Content -LiteralPath $ownership -Raw | ConvertFrom-Json
+    if ($proof.generation -cne $generation -or $proof.dataRoot -cne $runtime.FabricDataRoot -or
+        $proof.logRoot -cne $runtime.FabricLogRoot) { throw 'Fresh ownership marker does not match registered roots.' }
+    $records = @(Get-ChildItem -LiteralPath (Join-Path $dedicatedPath "work\FabricLiftGenerations\$generation\Deployments") -File -Filter '*.json')
     if ($records.Count -ne 1) { throw 'Expected exactly one FabricLift deployment record.' }
     $record = Get-Content -LiteralPath $records[0].FullName -Raw | ConvertFrom-Json
     if ($record.completed -ne $true -or $record.applicationName -cne $appName -or
-        -not $record.nativeApplicationId) { throw 'Guest deployment record is incomplete.' }
+        $record.manifestSha256 -cne $proof.manifestSha256 -or -not $record.nativeApplicationId -or
+        -not $record.nativeRegistrationId -or -not $record.nativeInstanceFileId) {
+        throw 'Guest deployment record is incomplete.'
+    }
     [ordered]@{
+        generationId = $generation
+        dataRoot = $runtime.FabricDataRoot
+        logRoot = $runtime.FabricLogRoot
         manifestSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($manifest)))
         ownershipSha256 = (Get-FileHash -LiteralPath $ownership).Hash
         deploymentSha256 = (Get-FileHash -LiteralPath $records[0].FullName).Hash
@@ -235,7 +254,10 @@ function Invoke-AppHost([bool] $Fresh) {
         $stderr = $proc.StandardError.ReadToEndAsync()
         $line = $proc.StandardOutput.ReadLineAsync()
         $latest = @{}
-        $expected = @('fabric', 'fabric-node-1', 'fabric-node-2', 'fabric-node-3', 'fabric-node-4')
+        $expected = @('fabric') + @($types | ForEach-Object -Begin { $i = 0 } -Process {
+            $i++
+            "fabric-node-$i | $_"
+        })
         if ($Fresh) { $expected += 'guest' }
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         while ($deadline.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
@@ -350,8 +372,8 @@ $nugetConfig = Join-Path $scratch 'NuGet.Config'
 $restoreOptions = @('--configfile', $nugetConfig, '--packages', $cache, '--no-http-cache', '-p:NuGetAudit=false')
 Invoke-LocalBuild (@('restore', $project) + $restoreOptions)
 $assets = Get-Content -LiteralPath (Join-Path $projectDir 'obj/project.assets.json') -Raw | ConvertFrom-Json -AsHashtable
-$library = $assets.libraries['ServiceFabric.Aspire.Hosting/0.1.0-alpha.2']
-$restored = Join-Path $cache 'servicefabric.aspire.hosting/0.1.0-alpha.2'
+$library = $assets.libraries['ServiceFabric.Aspire.Hosting/0.1.0-alpha.3']
+$restored = Join-Path $cache 'servicefabric.aspire.hosting/0.1.0-alpha.3'
 $restoredPackage = Join-Path $restored $packageName.ToLowerInvariant()
 $restoredDll = Join-Path $restored 'lib/net10.0/ServiceFabric.Aspire.Hosting.dll'
 if ($null -eq $library -or $library.type -cne 'package' -or $library.sha512 -cne $packageSha512 -or
@@ -402,6 +424,9 @@ if ($LASTEXITCODE -ne 0) { throw "Staged guest failed SDK validation ($LASTEXITC
 Write-Host 'SDK validated staged guest and StatelessApi placement parameter.'
 if ($Mode -eq 'BuildOnly') { return }
 $dedicatedPath = Assert-FreshGuard
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+[void][IO.FileSystemAclExtensions]::CreateDirectory($acl, $dedicatedPath)
 Import-Module $module
 $first = Invoke-AppHost $true | ConvertTo-Json -Depth 6 -Compress
 Write-Host "First $first"

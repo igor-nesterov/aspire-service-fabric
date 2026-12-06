@@ -9,6 +9,18 @@ namespace ServiceFabric.Aspire.Hosting;
 
 public static class ServiceFabricHostingExtensions
 {
+    private static readonly string[] DashboardNodeIcons =
+    [
+        "Server",
+        "Database",
+        "Cloud",
+        "Desktop",
+        "Laptop",
+        "Globe",
+        "Cube",
+        "Home",
+    ];
+
     /// <summary>Registers a local, read-only cluster unless an operator mode is explicitly selected.</summary>
     public static IResourceBuilder<ServiceFabricClusterResource> AddServiceFabricCluster(
         this IDistributedApplicationBuilder builder,
@@ -62,13 +74,25 @@ public static class ServiceFabricHostingExtensions
 
         var cluster = new ServiceFabricClusterResource(name, types);
         var nodeIndex = 0;
+        var nodeTypeIndex = 0;
         foreach (var type in types)
         {
+            var iconName = DashboardNodeIcons[nodeTypeIndex++];
             for (var slot = 1; slot <= type.Count; slot++)
             {
-                var nodeName = FormattableString.Invariant($"{name}-node-{++nodeIndex}");
+                var nodeName = FormattableString.Invariant(
+                    $"{name}-node-{++nodeIndex} | {type.Name}"
+                );
                 GuardAvailableName(builder, nodeName);
-                cluster.Nodes.Add(new ServiceFabricNodeResource(nodeName, type.Name, slot));
+                cluster.Nodes.Add(
+                    new ServiceFabricNodeResource(
+                        nodeName,
+                        type.Name,
+                        slot,
+                        iconName,
+                        IconVariant.Filled
+                    )
+                );
             }
         }
 
@@ -91,7 +115,9 @@ public static class ServiceFabricHostingExtensions
                 .WithInitialState(
                     FabricLiftNotifications.Initial(
                         "Service Fabric node",
-                        new("Node type", node.NodeType)
+                        new("Node type", node.NodeType),
+                        node.IconName,
+                        node.IconVariant
                     )
                 );
         }
@@ -147,11 +173,24 @@ public static class ServiceFabricHostingExtensions
     )
     {
         ArgumentNullException.ThrowIfNull(cluster);
-        cluster.Resource.SelectMode(
-            ServiceFabricClusterMode.Fresh,
-            roots: GetRoots(workRoot, dataRoot, logRoot)
-        );
+        var roots = GetRoots(workRoot, dataRoot, logRoot);
+        // Standalone SF accepts up to 80 characters for FabricDataRoot. Reserve
+        // the separator and 32-character generation ID for both native roots.
+        CheckNativeBase(roots.Data, nameof(dataRoot));
+        CheckNativeBase(roots.Log, nameof(logRoot));
+        cluster.Resource.SelectMode(ServiceFabricClusterMode.Fresh, roots: roots);
         return cluster;
+
+        static void CheckNativeBase(string path, string parameter)
+        {
+            if (path.Length > 47)
+            {
+                throw new ArgumentException(
+                    "Dedicated data and log bases must be at most 47 characters.",
+                    parameter
+                );
+            }
+        }
     }
 
     /// <summary>Generates a configuration bundle without bringing up or deploying to a cluster.</summary>

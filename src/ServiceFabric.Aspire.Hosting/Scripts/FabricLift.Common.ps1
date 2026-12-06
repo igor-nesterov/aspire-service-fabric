@@ -1,8 +1,36 @@
 Set-StrictMode -Version 2.0
 
 function New-FabricLiftSafeException {
-    param([string] $Message)
-    return New-Object InvalidOperationException($Message)
+    param([string] $Message, [ValidateSet('Unowned', 'ConfigurationMismatch')] [string] $Refusal)
+    $exception = New-Object InvalidOperationException($Message)
+    $exception.Data['FabricLiftSafeFailure'] = $true
+    if ($Refusal) { $exception.Data['FabricLiftRefusal'] = $Refusal }
+    return $exception
+}
+
+function Get-FabricLiftFreshFailureCategory {
+    param([Exception] $Exception)
+    $category = 'unexpected'
+    for ($cause = $Exception; $null -ne $cause; $cause = $cause.InnerException) {
+        if ($cause -is [UnauthorizedAccessException]) { return 'access-denied' }
+        if ($cause -is [TimeoutException] -or $cause.GetType().FullName -ceq 'System.ServiceProcess.TimeoutException') {
+            return 'timeout'
+        }
+        $code = if ($cause -is [ComponentModel.Win32Exception]) { $cause.NativeErrorCode }
+        if ($cause -is [IO.IOException]) {
+            $category = 'io'
+            if (($cause.HResult -band -65536) -eq -2147024896) { $code = $cause.HResult -band 65535 }
+        }
+        switch ($code) {
+            { $_ -in @(2, 3) } { return 'not-found' }
+            5 { return 'access-denied' }
+            { $_ -in @(32, 33) } { return 'in-use' }
+            { $_ -in @(1051, 1061, 1062) } { return 'service-control' }
+            { $_ -in @(1053, 1460) } { return 'timeout' }
+        }
+        if ($cause.Data['FabricLiftSafeFailure']) { $category = 'proof-refused' }
+    }
+    return $category
 }
 
 function Read-FabricLiftRequest {
@@ -43,7 +71,8 @@ function Write-FabricLiftUtf8File {
     param(
         [Parameter(Mandatory = $true)] [string] $Path,
         [Parameter(Mandatory = $true)] [AllowEmptyString()] [string] $Text,
-        [switch] $CreateNew
+        [switch] $CreateNew,
+        [switch] $AdministratorOnly
     )
     Assert-FabricLiftNoReparsePath $Path 'output file'
     $parent = Split-Path -Parent $Path
@@ -52,7 +81,14 @@ function Write-FabricLiftUtf8File {
     }
     $encoding = New-Object Text.UTF8Encoding($false, $true)
     if ($CreateNew) {
-        $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        $stream = if ($AdministratorOnly) {
+            $acl = [Security.AccessControl.FileSecurity]::new()
+            $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)')
+            [IO.FileStream]::new($Path, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::Write,
+                [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $acl)
+        } else {
+            [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        }
         try {
             $bytes = $encoding.GetBytes($Text)
             $stream.Write($bytes, 0, $bytes.Length)
@@ -388,7 +424,7 @@ function Get-FabricLiftRemainingTimeout {
     param([DateTime] $Deadline, [int] $Maximum = 30)
     $seconds = [Math]::Floor(($Deadline - [DateTime]::UtcNow).TotalSeconds)
     if ($seconds -lt 1) { throw (New-FabricLiftSafeException 'The operation reached its deadline.') }
-    return [int] [Math]::Min($Maximum, $seconds)
+    return [int] [Math]::Min([double] $Maximum, $seconds)
 }
 
 function Get-FabricLiftXmlHash {
@@ -407,9 +443,14 @@ function Get-FabricLiftXmlHash {
 }
 
 function Read-FabricLiftXmlFile {
-    param([string] $Path, [string] $ExpectedManifestSha256)
-    Assert-FabricLiftNoReparsePath $Path 'manifest path'
-    $stream = [IO.File]::OpenRead($Path)
+    param([string] $Path, [string] $ExpectedManifestSha256, [switch] $ExactNativeEntry)
+    if ($ExactNativeEntry) {
+        $null = Get-FabricLiftDirectoryId $Path $false
+        $stream = [IO.File]::OpenRead('\\?\' + $Path)
+    } else {
+        Assert-FabricLiftNoReparsePath $Path 'manifest path'
+        $stream = [IO.File]::OpenRead($Path)
+    }
     try {
         if ($ExpectedManifestSha256) {
             $sha = [Security.Cryptography.SHA256]::Create()
@@ -425,8 +466,14 @@ function Read-FabricLiftXmlFile {
         }
         $xml = New-Object Xml.XmlDocument
         $xml.XmlResolver = $null
-        $xml.Load($stream)
-        return $xml
+        $settings = [Xml.XmlReaderSettings]::new()
+        $settings.XmlResolver = $null
+        $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+        $reader = [Xml.XmlReader]::Create($stream, $settings)
+        try {
+            $xml.Load($reader)
+            return $xml
+        } finally { $reader.Dispose() }
     } finally {
         $stream.Dispose()
     }
@@ -434,7 +481,7 @@ function Read-FabricLiftXmlFile {
 
 function Assert-FabricLiftEndpointManifest {
     param([xml] $Local, [DateTime] $Deadline)
-    [xml] $live = Get-ServiceFabricClusterManifest -TimeoutSec (Get-FabricLiftRemainingTimeout $Deadline)
+    [xml] $live = Get-ServiceFabricClusterManifest -TimeoutSec (Get-FabricLiftRemainingTimeout $Deadline) -ErrorAction Stop
     if ((Get-FabricLiftXmlHash $live) -cne (Get-FabricLiftXmlHash $Local)) {
         throw (New-FabricLiftSafeException 'The connected endpoint does not serve the pinned manifest.')
     }
@@ -519,7 +566,8 @@ function Test-FabricLiftApplicationPlacement {
 
 function Get-FabricLiftObservation {
     param([string] $Endpoint, [string] $OnlyApplicationName, [string] $ExpectedManifestSha256,
-        [DateTime] $Deadline = [DateTime]::UtcNow.AddSeconds(28), [string] $WorkRoot, [hashtable] $OwnedDeployments)
+        [DateTime] $Deadline = [DateTime]::UtcNow.AddSeconds(28), [string] $WorkRoot, [hashtable] $OwnedDeployments,
+        [switch] $ClusterOnly, [string] $Generation)
     . Connect-FabricLiftCluster $Endpoint -Deadline $Deadline
     $manifestHash = ''
     $storeRoot = $null
@@ -556,7 +604,9 @@ function Get-FabricLiftObservation {
         }
     })
 
-    $apps = if ($OnlyApplicationName) {
+    $apps = if ($ClusterOnly) {
+        @()
+    } elseif ($OnlyApplicationName) {
         @(Get-ServiceFabricApplication -ApplicationName $OnlyApplicationName -TimeoutSec (Get-FabricLiftRemainingTimeout $Deadline))
     } else {
         @(Get-ServiceFabricApplication -TimeoutSec (Get-FabricLiftRemainingTimeout $Deadline) | Where-Object {
@@ -603,7 +653,7 @@ function Get-FabricLiftObservation {
         try {
             if ($null -ne $OwnedDeployments -and $OwnedDeployments.ContainsKey($name)) {
                 $owner = Get-FabricLiftObservedDeployment $app $WorkRoot $storeRoot $ExpectedManifestSha256 `
-                    $OwnedDeployments[$name] $Deadline
+                    $OwnedDeployments[$name] $Deadline $Generation
             }
             if ($replicasKnown -and (Get-FabricLiftHealthText $health) -ceq 'Ok' -and
                 ($null -eq $OwnedDeployments -or $null -ne $owner)) {
@@ -663,22 +713,33 @@ function Wait-FabricLiftObservationReady {
         [string] $ExpectedManifestSha256,
         [DateTime] $Deadline = [DateTime]::MaxValue,
         [string] $WorkRoot,
-        [hashtable] $OwnedDeployments
+        [hashtable] $OwnedDeployments,
+        [int] $ConsecutiveReady = 1,
+        [switch] $ClusterOnly,
+        [string] $Generation
     )
     $limit = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     if ($Deadline -gt $limit) { $Deadline = $limit }
     $last = $null
+    $readyCount = 0
     while ([DateTime]::UtcNow -lt $Deadline) {
         try {
             $last = Get-FabricLiftObservation $Endpoint $OnlyApplicationName $ExpectedManifestSha256 `
-                -Deadline $Deadline -WorkRoot $WorkRoot -OwnedDeployments $OwnedDeployments
+                -Deadline $Deadline -WorkRoot $WorkRoot -OwnedDeployments $OwnedDeployments `
+                -ClusterOnly:$ClusterOnly -Generation $Generation
             $ready = Test-FabricLiftObservationReady $last
             if ($RequireApplication) {
                 $ready = $ready -and @($last.applications).Count -eq 1 -and $last.applications[0].ready
             }
-            if ($ready) { return $last }
+            if ($ready) {
+                $readyCount++
+                if ($readyCount -ge $ConsecutiveReady) { return $last }
+            } else {
+                $readyCount = 0
+            }
         } catch {
             $last = $null
+            $readyCount = 0
         }
         $remaining = [Math]::Min(5000, ($Deadline - [DateTime]::UtcNow).TotalMilliseconds)
         if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int] $remaining) }

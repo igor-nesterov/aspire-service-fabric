@@ -310,6 +310,8 @@ public sealed class FabricLiftMockedOperationsTests
             function Open-FabricLiftHostMutex { $null }
             function Close-FabricLiftHostMutex { param($Mutex) }
             function Import-FabricLiftServiceFabricModule { }
+            function Get-FabricLiftDedicatedState { }
+            function Set-FabricLiftDedicatedState { throw 'Must not write machine state' }
             function New-ServiceFabricNodeConfiguration { $script:mutations++; throw 'Must not mutate' }
             function Start-Service { $script:mutations++; throw 'Must not start service' }
 
@@ -325,7 +327,10 @@ public sealed class FabricLiftMockedOperationsTests
             }
             function Get-ItemProperty {
                 param($LiteralPath, $ErrorAction)
-                [pscustomobject]@{ FabricVersion = '11.3.365.1'; FabricDataRoot = $emptyExistingData; FabricLogRoot = $emptyExistingLog }
+                if ($mode -in @('emptyRegisteredRoots', 'nonEmptyData')) {
+                    return [pscustomobject]@{ FabricVersion = '11.3.365.1'; FabricDataRoot = $emptyExistingData; FabricLogRoot = $emptyExistingLog }
+                }
+                [pscustomobject]@{ FabricVersion = '11.3.365.1' }
             }
             function Get-ServiceFabricNodeConfiguration {
                 param($TimeoutSec)
@@ -364,7 +369,8 @@ public sealed class FabricLiftMockedOperationsTests
                 boundTcp = 'Fresh allocation conflicts with host-bound port 19000.'
                 boundUdp = 'Fresh allocation conflicts with host-bound port 19000.'
                 reservedPort = 'Fresh allocation conflicts with reserved host port 19000.'
-                nonEmptyData = 'Host is not empty because a requested or registered root has content.'
+                emptyRegisteredRoots = 'Host has pre-existing native root registrations.'
+                nonEmptyData = 'Host has pre-existing native root registrations.'
             }
             foreach ($scenario in $expected.Keys) {
                 $mode = $scenario
@@ -389,7 +395,7 @@ public sealed class FabricLiftMockedOperationsTests
             [Console]::Out.Write("MUTATIONS=$($script:mutations)")
             """;
 
-        var result = harness.RunIsolatedScript(script);
+        var result = harness.RunIsolatedScript(script, mockDedicatedHost: true);
 
         Assert.AreEqual(0, result.ExitCode, result.Stderr);
         Assert.AreEqual("MUTATIONS=0", result.Stdout);
@@ -400,7 +406,7 @@ public sealed class FabricLiftMockedOperationsTests
     public void MockedFreshProvisioningReturnsSingleProtocolObjectRatherThanPipelineArray()
     {
         using var harness = new FabricLiftOfflineScriptHarness();
-        var result = RunMockedFreshProvisioning(harness, hasRegisteredRoots: true);
+        var result = RunMockedFreshProvisioning(harness);
 
         Assert.AreEqual(0, result.ExitCode, result.Stderr);
         using var doc = JsonDocument.Parse(result.Stdout);
@@ -415,7 +421,7 @@ public sealed class FabricLiftMockedOperationsTests
     public void MockedFreshProvisioningSucceedsWhenRegistryHasNoPriorFabricDataRootProperty()
     {
         using var harness = new FabricLiftOfflineScriptHarness();
-        var result = RunMockedFreshProvisioning(harness, hasRegisteredRoots: false);
+        var result = RunMockedFreshProvisioning(harness);
 
         Assert.AreEqual(0, result.ExitCode, result.Stderr);
         using var doc = JsonDocument.Parse(result.Stdout);
@@ -423,11 +429,11 @@ public sealed class FabricLiftMockedOperationsTests
     }
 
     private static FabricLiftScriptResult RunMockedFreshProvisioning(
-        FabricLiftOfflineScriptHarness harness,
-        bool hasRegisteredRoots
+        FabricLiftOfflineScriptHarness harness
     )
     {
         var (work, data, log) = harness.CreateIsolatedRoots("fresh");
+        Directory.CreateDirectory(Path.GetDirectoryName(work)!);
         var script = $$"""
             $ErrorActionPreference = 'Stop'
             Set-StrictMode -Version 2.0
@@ -437,21 +443,20 @@ public sealed class FabricLiftMockedOperationsTests
 
             Add-Type -AssemblyName System.ServiceProcess
             $script:serviceStatus = [System.ServiceProcess.ServiceControllerStatus]::Stopped
-            $regDataRoot = Join-Path $PWD 'empty-reg-data'
-            $regLogRoot = Join-Path $PWD 'empty-reg-log'
-            New-Item -ItemType Directory -Force -Path $regDataRoot, $regLogRoot | Out-Null
-            $mockPin = ('A' * 64)
+            $script:configured = $false
+            $mockPin = Get-FabricLiftTextHash '<ClusterManifest />'
 
             function New-FabricLiftBundle {
-                param($Request, $NodeTypes, $WorkRoot, $DataRoot, $LogRoot)
-                $bundleDir = Get-FabricLiftBundlePath $NodeTypes $WorkRoot $DataRoot $LogRoot
+                param($Request, $NodeTypes, $WorkRoot, $DataRoot, $LogRoot, $Generation, $ConfigJson)
+                $bundleDir = Join-Path (Get-FabricLiftGenerationPath $WorkRoot $Generation) 'Bundle'
                 New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
                 $mPath = Join-Path $bundleDir 'ClusterManifest.xml'
                 $cPath = Join-Path $bundleDir 'ClusterConfig.json'
                 $mdPath = Join-Path $bundleDir 'ClusterConfigMetadata.json'
                 Write-FabricLiftUtf8File $mPath '<ClusterManifest />'
-                Write-FabricLiftUtf8File $cPath '{}'
+                Write-FabricLiftUtf8File $cPath $ConfigJson
                 Write-FabricLiftUtf8File $mdPath '{}'
+                Write-FabricLiftUtf8File (Join-Path $bundleDir 'OperatorPin.json') '{}'
                 [pscustomobject]@{
                     BundlePath = $bundleDir
                     Pin = [pscustomobject]@{
@@ -462,9 +467,16 @@ public sealed class FabricLiftMockedOperationsTests
                 }
             }
             function Assert-FabricLiftAdministrator { }
+            function Get-FabricLiftDedicatedSecurityDescriptor {
+                [Security.AccessControl.RawSecurityDescriptor]::new('O:BAG:BAD:(A;;FA;;;SY)(A;;FA;;;BA)')
+            }
             function Open-FabricLiftHostMutex { $null }
             function Close-FabricLiftHostMutex { param($Mutex) }
             function Import-FabricLiftServiceFabricModule { }
+            function Get-FabricLiftDedicatedState { }
+            function Set-FabricLiftDedicatedState { param($Record) }
+            function Resolve-FabricLiftSdkInstall { [pscustomobject]@{ CodePath = $PWD.Path } }
+            function New-FabricLiftConfigObject { param($Install, $NodeTypes, $DataRoot, $LogRoot) [pscustomobject]@{} }
             function Get-Service {
                 param($Name, $ErrorAction)
                 $svc = [pscustomobject]@{ Status = $script:serviceStatus }
@@ -477,12 +489,17 @@ public sealed class FabricLiftMockedOperationsTests
             function Get-Process { param($Name, $ErrorAction) @() }
             function Get-ItemProperty {
                 param($LiteralPath, $ErrorAction)
-                if (${{hasRegisteredRoots.ToString().ToLowerInvariant()}} -or $script:serviceStatus -eq 'Running') {
+                if ($script:configured) {
                     return [pscustomobject]@{ FabricVersion = '11.3.365.1'; FabricDataRoot = $script:regDataRoot; FabricLogRoot = $script:regLogRoot }
                 }
                 [pscustomobject]@{ FabricVersion = '11.3.365.1' }
             }
-            function Get-ServiceFabricNodeConfiguration { param($TimeoutSec, $ErrorAction) }
+            function Get-ServiceFabricNodeConfiguration {
+                param($TimeoutSec, $ErrorAction)
+                if ($script:configured) {
+                    [IO.File]::ReadAllText((Join-Path $script:regDataRoot 'clusterManifest.xml'))
+                }
+            }
             function Test-FabricLiftClientListener { param($Endpoint) $false }
             function Get-NetTCPConnection { param($ErrorAction) }
             function Get-NetUDPEndpoint { param($ErrorAction) }
@@ -490,6 +507,7 @@ public sealed class FabricLiftMockedOperationsTests
             function New-ServiceFabricNodeConfiguration {
                 param($ClusterManifestPath, $FabricDataRoot, $FabricLogRoot, [switch]$RunFabricHostServiceAsManual, $ErrorAction)
                 if (-not $RunFabricHostServiceAsManual) { throw 'Native configure must not start FabricHostSvc' }
+                $script:configured = $true
                 $script:regDataRoot = $FabricDataRoot
                 $script:regLogRoot = $FabricLogRoot
                 New-Item -ItemType Directory -Force -Path $FabricDataRoot, $FabricLogRoot | Out-Null
@@ -504,10 +522,16 @@ public sealed class FabricLiftMockedOperationsTests
             function Start-Service {
                 param($Name, $ErrorAction)
                 if ($Name -cne 'FabricHostSvc') { throw 'Unexpected service' }
+                foreach ($name in @('ClusterConfig.json', 'ClusterConfigMetadata.json')) {
+                    if (-not (Test-Path -LiteralPath (Join-Path $script:regDataRoot $name) -PathType Leaf)) {
+                        throw 'Host started before both UOS bootstrap files were copied'
+                    }
+                }
                 $script:serviceStatus = [System.ServiceProcess.ServiceControllerStatus]::Running
             }
             function Wait-FabricLiftObservationReady {
-                param($Endpoint, $ExpectedManifestSha256, $TimeoutSeconds)
+                param($Endpoint, $ExpectedManifestSha256, $TimeoutSeconds, $ConsecutiveReady, [switch]$ClusterOnly)
+                if ($ConsecutiveReady -ne 2 -or -not $ClusterOnly) { throw 'Expected sustained cluster readiness' }
                 [pscustomobject]@{
                     health = 'Ok'
                     uosHealth = 'Ok'
@@ -535,7 +559,7 @@ public sealed class FabricLiftMockedOperationsTests
             [Console]::Out.Write((ConvertTo-Json -InputObject $rawResult -Depth 10 -Compress))
             """;
 
-        return harness.RunIsolatedScript(script);
+        return harness.RunIsolatedScript(script, mockDedicatedHost: true);
     }
 
     [TestMethod]
@@ -569,7 +593,15 @@ public sealed class FabricLiftMockedOperationsTests
             function Open-FabricLiftHostMutex { $null }
             function Close-FabricLiftHostMutex { param($Mutex) }
             function Import-FabricLiftServiceFabricModule { }
-            function Get-ServiceFabricNodeConfiguration { param($TimeoutSec, $ErrorAction) }
+            function Get-FabricLiftDedicatedState { }
+            function Set-FabricLiftDedicatedState { throw 'Must not write machine state' }
+            $script:nativeConfigured = $false
+            function Get-ServiceFabricNodeConfiguration {
+                param($TimeoutSec, $ErrorAction)
+                if ($script:nativeConfigured) {
+                    [IO.File]::ReadAllText((Join-Path $request.dataRoot 'clusterManifest.xml'))
+                }
+            }
             function Get-Service { throw 'Must not query live services' }
             function Connect-ServiceFabricCluster { throw 'Must not connect' }
             function New-FabricLiftBundle { throw 'Must not generate or adopt a bundle' }
@@ -578,7 +610,7 @@ public sealed class FabricLiftMockedOperationsTests
             function Write-FabricLiftUtf8File { throw 'Must not write provisioning artifacts' }
             function Get-ItemProperty {
                 param($LiteralPath, $ErrorAction)
-                [pscustomobject]@{ FabricDataRoot = '{{data}}'; FabricLogRoot = '{{log}}' }
+                [pscustomobject]@{}
             }
 
             function Assert-NoRecovery([string]$Expected) {
@@ -599,11 +631,12 @@ public sealed class FabricLiftMockedOperationsTests
             Assert-NoRecovery 'Interrupted fresh provisioning is not recoverable.'
             [void][IO.Directory]::CreateDirectory($request.dataRoot)
             [IO.File]::WriteAllText((Join-Path $request.dataRoot 'clusterManifest.xml'), '<ClusterManifest />')
+            $script:nativeConfigured = $true
             Assert-NoRecovery 'Configured host has no completed fresh ownership marker.'
             [Console]::Out.Write('Rejected both intents')
             """;
 
-        var result = harness.RunIsolatedScript(script);
+        var result = harness.RunIsolatedScript(script, mockDedicatedHost: true);
 
         Assert.AreEqual(0, result.ExitCode, result.Stderr);
         Assert.AreEqual("Rejected both intents", result.Stdout);
@@ -624,15 +657,15 @@ public sealed class FabricLiftMockedOperationsTests
             $env:LOCALAPPDATA = Join-Path $PWD 'mock-local-app-data'
 
             $existingModeDeployPayload = ConvertFrom-Json '{{JsonSerializer.Serialize(new
-            {
-                operation = "deploy",
-                endpoint = "127.0.0.1:19000",
-                manifestSha256 = pin,
-                nodeTypes = new[] { new { name = "Primary", count = 1 }, new { name = "Worker", count = 1 } },
-                applicationName = "fabric:/Guest",
-                packagePath = packageDir,
-                parameters = new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == Worker" }
-            })}}'
+        {
+            operation = "deploy",
+            endpoint = "127.0.0.1:19000",
+            manifestSha256 = pin,
+            nodeTypes = new[] { new { name = "Primary", count = 1 }, new { name = "Worker", count = 1 } },
+            applicationName = "fabric:/Guest",
+            packagePath = packageDir,
+            parameters = new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == Worker" }
+        })}}'
 
             $res = Invoke-FabricLiftRequest $existingModeDeployPayload
             if (-not (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'FabricLift\{{pin}}\FabricLiftDeployments') -PathType Container)) {
@@ -641,7 +674,7 @@ public sealed class FabricLiftMockedOperationsTests
             [Console]::Out.Write($res.health)
             """;
 
-        var result = harness.RunIsolatedScript(script);
+        var result = harness.RunIsolatedScript(script, mockDedicatedHost: true);
 
         Assert.AreEqual(0, result.ExitCode, result.Stderr);
         Assert.AreEqual("Ok", result.Stdout);
@@ -677,18 +710,18 @@ public sealed class FabricLiftMockedOperationsTests
             }
 
             $baseJson = '{{JsonSerializer.Serialize(new
-            {
-                operation = "deploy",
-                endpoint = "127.0.0.1:19000",
-                workRoot = work,
-                dataRoot = data,
-                logRoot = log,
-                manifestSha256 = pin,
-                nodeTypes = new[] { new { name = "Primary", count = 1 }, new { name = "Worker", count = 1 } },
-                applicationName = "fabric:/Guest",
-                packagePath = validSfpkg,
-                parameters = new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == Worker" }
-            })}}'
+        {
+            operation = "deploy",
+            endpoint = "127.0.0.1:19000",
+            workRoot = work,
+            dataRoot = data,
+            logRoot = log,
+            manifestSha256 = pin,
+            nodeTypes = new[] { new { name = "Primary", count = 1 }, new { name = "Worker", count = 1 } },
+            applicationName = "fabric:/Guest",
+            packagePath = validSfpkg,
+            parameters = new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == Worker" }
+        })}}'
 
             $zipSlipReq = ConvertFrom-Json $baseJson
             $zipSlipReq.packagePath = '{{traversalSfpkg}}'
@@ -742,7 +775,7 @@ public sealed class FabricLiftMockedOperationsTests
             [Console]::Out.Write((ConvertTo-Json @($mutatingCalls) -Compress))
             """;
 
-        var result = harness.RunIsolatedScript(script);
+        var result = harness.RunIsolatedScript(script, mockDedicatedHost: true);
 
         Assert.AreEqual(0, result.ExitCode, result.Stderr);
         using var doc = JsonDocument.Parse(result.Stdout);
@@ -790,18 +823,18 @@ public sealed class FabricLiftMockedOperationsTests
             $script:fixturePin = '{{pin}}'
 
             $req = ConvertFrom-Json '{{JsonSerializer.Serialize(new
-            {
-                operation = "deploy",
-                endpoint = "127.0.0.1:19000",
-                workRoot = work,
-                dataRoot = data,
-                logRoot = log,
-                manifestSha256 = pin,
-                nodeTypes = new[] { new { name = "Primary", count = 1 }, new { name = "Worker", count = 1 } },
-                applicationName = "fabric:/Guest",
-                packagePath = packageDir,
-                parameters = new Dictionary<string, string>()
-            })}}'
+        {
+            operation = "deploy",
+            endpoint = "127.0.0.1:19000",
+            workRoot = work,
+            dataRoot = data,
+            logRoot = log,
+            manifestSha256 = pin,
+            nodeTypes = new[] { new { name = "Primary", count = 1 }, new { name = "Worker", count = 1 } },
+            applicationName = "fabric:/Guest",
+            packagePath = packageDir,
+            parameters = new Dictionary<string, string>()
+        })}}'
 
             $first = Invoke-FabricLiftDeploy $req
             $script:fixtureApps[0].ApplicationParameters = @()
@@ -812,7 +845,7 @@ public sealed class FabricLiftMockedOperationsTests
             [Console]::Out.Write($rerun.health)
             """;
 
-        var result = harness.RunIsolatedScript(script);
+        var result = harness.RunIsolatedScript(script, mockDedicatedHost: true);
 
         Assert.AreEqual(0, result.ExitCode, result.Stderr);
         Assert.AreEqual("Ok", result.Stdout);
@@ -832,6 +865,9 @@ public sealed class FabricLiftMockedOperationsTests
         $script:fixtureCodePath = Join-Path $PWD 'mock-sf-code'
         [void](New-Item -ItemType Directory -Path $script:fixtureStore)
 
+        # No dedicated generation exists on the simulated host.
+        function Get-FabricLiftDedicatedState { }
+        function Set-FabricLiftDedicatedState { throw 'Must not write machine state' }
         function Resolve-FabricLiftSdkInstall { [pscustomobject]@{ CodePath = $script:fixtureCodePath } }
         # Substitute only ImageBuilder's manifest projection; keep package, image store and ownership I/O real.
         function Get-FabricLiftProvisionedManifestHash {

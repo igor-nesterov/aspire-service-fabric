@@ -7,6 +7,12 @@ internal static class FabricLiftProtocol
     internal static bool IsSha256(string? hash) =>
         hash is { Length: 64 } && hash.All(char.IsAsciiHexDigit);
 
+    internal static bool IsReceiptId(string? value) =>
+        Guid.TryParseExact(value, "N", out var id) && id != Guid.Empty;
+
+    internal static bool IsFreshReceipt(string? manifestSha256, string? generationId) =>
+        IsSha256(manifestSha256) && IsReceiptId(generationId);
+
     internal sealed record Roots(string Work, string Data, string Log);
 
     internal sealed record Request(
@@ -20,7 +26,9 @@ internal static class FabricLiftProtocol
         string? PackagePath,
         string? ApplicationName,
         IReadOnlyDictionary<string, string>? Parameters,
-        IReadOnlyDictionary<string, string>? OwnedDeployments
+        IReadOnlyDictionary<string, string>? OwnedDeployments,
+        string? Overwrite = null,
+        string? GenerationId = null
     );
 
     internal sealed record Response(
@@ -29,7 +37,8 @@ internal static class FabricLiftProtocol
         Node?[]? Nodes,
         Application?[]? Applications,
         string? ManifestSha256,
-        string? BundlePath
+        string? BundlePath,
+        string? GenerationId = null
     );
 
     internal sealed record Node(string? Name, string? NodeType, string? Health, string? Status);

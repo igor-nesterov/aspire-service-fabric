@@ -6,13 +6,17 @@ internal sealed class FabricLiftNotifications(ResourceNotificationService notifi
 {
     internal static CustomResourceSnapshot Initial(
         string type,
-        ResourcePropertySnapshot property
+        ResourcePropertySnapshot property,
+        string? iconName = null,
+        IconVariant? iconVariant = null
     ) =>
         new()
         {
             ResourceType = type,
             Properties = [property],
             State = new(KnownResourceStates.NotStarted, KnownResourceStateStyles.Info),
+            IconName = iconName,
+            IconVariant = iconVariant,
         };
 
     internal Task PublishStartingAsync(IResource resource) =>

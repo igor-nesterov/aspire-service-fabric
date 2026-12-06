@@ -37,6 +37,16 @@ internal sealed class FabricLiftWorker(
         {
             // Stopping AppHost stops observation, not Service Fabric.
         }
+        catch (FabricLiftLifecycleRefusal refusal)
+        {
+            logger.LogWarning("FabricLift: {Reason}", refusal.Message);
+            await PublishClusterFailureAsync(refusal.Message).ConfigureAwait(false);
+        }
+        catch (FabricLiftFreshFailure failure)
+        {
+            logger.LogWarning("FabricLift: {Reason}", failure.Message);
+            await PublishClusterFailureAsync(failure.Message).ConfigureAwait(false);
+        }
         catch (Exception exception) when (IsProcessFailure(exception))
         {
             logger.LogWarning(
@@ -70,14 +80,16 @@ internal sealed class FabricLiftWorker(
         }
 
         var pin = cluster.ManifestSha256;
+        string? generationId = null;
         if (cluster.Mode == ServiceFabricClusterMode.Fresh)
         {
             var fresh = await process.InvokeAsync(Request("fresh"), token).ConfigureAwait(false);
             pin = fresh.ManifestSha256;
-            if (!FabricLiftProtocol.IsSha256(pin))
+            generationId = fresh.GenerationId;
+            if (!FabricLiftProtocol.IsFreshReceipt(pin, generationId))
             {
                 throw new InvalidOperationException(
-                    "FabricLift did not return the fresh manifest pin. Deployment is blocked."
+                    "FabricLift did not return a verifiable fresh receipt. Deployment is blocked."
                 );
             }
         }
@@ -104,7 +116,8 @@ internal sealed class FabricLiftWorker(
                         Request(
                             "observe",
                             pin,
-                            ownedDeployments: ownedDeployments.Count == 0 ? null : ownedDeployments
+                            ownedDeployments: ownedDeployments.Count == 0 ? null : ownedDeployments,
+                            generationId: generationId
                         ),
                         token
                     )
@@ -136,7 +149,10 @@ internal sealed class FabricLiftWorker(
                     try
                     {
                         var deployment = await process
-                            .InvokeAsync(Request("deploy", pin, app), token)
+                            .InvokeAsync(
+                                Request("deploy", pin, app, generationId: generationId),
+                                token
+                            )
                             .ConfigureAwait(false);
                         if (
                             !string.Equals(
@@ -152,7 +168,7 @@ internal sealed class FabricLiftWorker(
                                 StringComparison.Ordinal
                             )
                             || application.DeploymentId is not string deploymentId
-                            || !Guid.TryParseExact(deploymentId, "N", out _)
+                            || !FabricLiftProtocol.IsReceiptId(deploymentId)
                         )
                         {
                             throw new InvalidOperationException(
@@ -193,7 +209,8 @@ internal sealed class FabricLiftWorker(
         string operation,
         string? pin = null,
         ServiceFabricApplicationResource? app = null,
-        IReadOnlyDictionary<string, string>? ownedDeployments = null
+        IReadOnlyDictionary<string, string>? ownedDeployments = null,
+        string? generationId = null
     ) =>
         new(
             operation,
@@ -206,7 +223,9 @@ internal sealed class FabricLiftWorker(
             app?.PackagePath,
             app?.ApplicationName,
             app?.Parameters,
-            ownedDeployments
+            ownedDeployments,
+            operation == "fresh" ? cluster.DedicatedOverwrite : null,
+            generationId
         );
 
     private async Task PublishClusterFailureAsync(string reason)
