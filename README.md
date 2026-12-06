@@ -1,20 +1,28 @@
 # FabricLift
 
-**Bring your Service Fabric apps into Aspire without rewriting them.**
+**Provision real local Service Fabric clusters and deploy your existing apps from Aspire.**
 
-FabricLift connects a local Windows Service Fabric cluster to your Aspire
-AppHost. See which nodes are healthy and where your replicas landed, right
-next to the other services you're developing. Keep your application packages
-and placement rules; Service Fabric still runs the workloads.
+Define your Windows cluster topology in AppHost and see where Service Fabric
+places your replicas. Observation is read-only by default; cluster creation
+and app deployment are explicit opt-ins.
 
-Start by observing a cluster you already have. On a dedicated development
-machine, you can also have AppHost create the topology and deploy your packages.
+## What works
+
+- Define 1-8 native node types with 1-3 nodes per type.
+- Generate an offline configuration bundle without starting a cluster.
+- Create a native cluster on a dedicated host or reuse a matching FabricLift-owned cluster.
+- Deploy a package directory or `.sfpkg` against a manifest pin, with declared app parameters.
+  Service Fabric applies the package's placement constraints.
+- See native health and actual app placement in Aspire, with node-type labels and icons.
+- Recreate on config drift with `.Overwrite()`, or reset a match with `.Overwrite(force: true)`.
 
 ## Observe your cluster from AppHost
 
 On Windows, start with an existing .NET 10 / Aspire 17 AppHost and a running
 local Service Fabric cluster at `127.0.0.1:19000`. You'll need the Service
 Fabric management cmdlets and Windows PowerShell 5.1 with local scripts allowed.
+FabricLift `17.0.1-preview.1` targets Aspire `17.0.1`. The `preview.1` suffix
+identifies the FabricLift preview, not a prerelease dependency on Aspire.
 
 From your AppHost directory, install
 [`ServiceFabric.Aspire.Hosting` from NuGet](https://www.nuget.org/packages/ServiceFabric.Aspire.Hosting):
@@ -23,9 +31,7 @@ From your AppHost directory, install
 dotnet add package ServiceFabric.Aspire.Hosting --prerelease
 ```
 
-In `Program.cs`, add the import and register the cluster before building the
-AppHost. Keep your other resource registrations and match the node type names
-and counts to your running cluster.
+In `Program.cs`, keep your other resources and match node types and counts to your running cluster.
 
 ```csharp
 using Aspire.Hosting;
@@ -33,7 +39,7 @@ using ServiceFabric.Aspire.Hosting;
 
 var builder = DistributedApplication.CreateBuilder(args);
 
-builder.AddServiceFabricCluster("fabric",
+var cluster = builder.AddServiceFabricCluster("fabric",
     new ServiceFabricNodeType("Stateful", 1),
     new ServiceFabricNodeType("StatelessApi", 2),
     new ServiceFabricNodeType("StatelessWorker", 2));
@@ -41,46 +47,64 @@ builder.AddServiceFabricCluster("fabric",
 builder.Build().Run();
 ```
 
-Run `dotnet run` from the AppHost directory and open the dashboard URL printed
-in the terminal. Select `fabric` for cluster health or a node row for its type
-and health. Observe mode is read-only: it adds dashboard resources, not nodes
-or deployments.
+Run `dotnet run` and open the printed dashboard URL. Select `fabric` or a node row for health.
+Register an already deployed app by URI and package as in the [sample AppHost](samples/FabricLift.AppHost/Program.cs).
+Open its **Placement** property, not the Relationships card. Observe mode never changes the cluster or deploys apps.
 
 ![Aspire dashboard showing a healthy Service Fabric cluster, five running nodes, and three running apps](docs/images/aspire-dashboard.png)
 
 *From a live run with repository code: Counter, Extra, and Heartbeat on one
 Stateful, two StatelessApi, and two StatelessWorker nodes.*
 
-The Relationships card connects resources registered in AppHost; it isn't a map
-of deployed replicas. To see actual replica locations, register an already
-deployed app with its existing URI and package, as shown in the
-[sample AppHost](samples/FabricLift.AppHost/Program.cs), then open the app's
-**Placement** property. Registration in observe mode doesn't deploy the package
-or change its placement rules.
-
 <a name="what-has-run"></a>
 
 ## Did my replicas land on the right nodes?
 
-In the run above, Heartbeat requested two instances on `StatelessApi`. Its
-placement view showed one on each API node, while Counter's primary ran on
-`Stateful`. Native Service Fabric queries confirmed both placements. Restarting
-AppHost with the same topology kept Counter's partition and its stored value
-continued increasing. The [integration guide](tests/FabricLift.Integration.AppHost/README.md)
-shows how to check placement independently.
+Native Service Fabric queries confirmed one Heartbeat instance on each `StatelessApi`
+node and Counter's primary on `Stateful`. Restarting AppHost with the same topology kept
+Counter's partition and its stored value kept increasing. See the [integration guide](tests/FabricLift.Integration.AppHost/README.md).
 
-The [source sample](samples/README.md) expects a running local cluster with one
-`Worker` node in observe mode. Use repository source for the latest features;
-the NuGet package may lag behind it.
+## Create a cluster and deploy an app
 
-## Before provisioning
+Use repository source to try these features if your installed package lacks them.
+On a disposable, dedicated Windows development host, install Service Fabric
+runtime **11.3.365.1** and SDK **8.3.365.1**. Use elevated 64-bit Windows
+PowerShell 5.1 and prepare `C:\FL` per the [dedicated host guide](samples/README.md#prepare-a-dedicated-host).
 
-FabricLift is for local Windows development, not production or high availability.
-Provisioning and overwrite require explicit opt-in on a disposable, dedicated
-machine with Service Fabric runtime **11.3.365.1** and SDK **8.3.365.1**.
-Overwrite can permanently erase app state. Generated clusters don't include
-Service Fabric Explorer, and stopping AppHost doesn't tear down the cluster.
-Read the [operator guide](samples/README.md#prepare-a-dedicated-host) before opting in.
+From the checkout root, run `dotnet build .\samples\FabricLift.AppHost` to
+stage the [sample package](samples/README.md). Copy the whole `GuestPackage`
+directory from `samples/FabricLift.AppHost/bin/Debug/net10.0/` next to your
+AppHost DLL after building it. Keep app packages outside `C:\FL`.
+
+Insert this opt-in before `builder.Build().Run()` in the quickstart above:
+
+```csharp
+var workRoot = @"C:\FL\Work";
+var dataRoot = @"C:\FL\Data";
+var logRoot = @"C:\FL\Log";
+
+cluster.UseDedicatedCluster(workRoot, dataRoot, logRoot).Overwrite();
+cluster.AddServiceFabricApplication("guest", "fabric:/FabricLiftGuest",
+    System.IO.Path.Combine(System.AppContext.BaseDirectory, "GuestPackage"),
+    new System.Collections.Generic.Dictionary<string, string> {
+        ["GuestPlacement"] = "NodeTypeName == StatelessApi"
+    });
+```
+
+Run AppHost elevated. Once the cluster is ready, FabricLift deploys against
+its manifest pin. Open **Placement** on `guest` to see its instance on an API node.
+
+| Dedicated policy | No cluster | Owned config matches | Owned config differs |
+| --- | --- | --- | --- |
+| No overwrite | Create | Reuse | Refuse, no changes |
+| `.Overwrite()` | Create | Reuse | Recreate |
+| `.Overwrite(force: true)` | Create | Recreate | Recreate |
+
+**Recreation can permanently erase app state.** Only verified FabricLift-owned
+clusters qualify; no automatic adoption, and foreign apps block reset. Health
+or app-only changes never trigger reset. Force requests recreation on every
+invocation; remove it after the intended run. Stopping AppHost leaves the cluster
+and apps in place.
 
 Questions or bugs? [Open an issue](https://github.com/igor-nesterov/aspire-service-fabric/issues).
 Licensed under [MIT](LICENSE).
