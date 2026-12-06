@@ -35,9 +35,9 @@ For a proven dedicated generation, add `.Overwrite()` after
 `UseDedicatedCluster(...)` in AppHost to permit a machine-wide reset only when
 effective cluster configuration changes. A match reuses the cluster.
 `.Overwrite(force: true)` also recreates matching configuration whenever
-explicitly passed; remove it after the intended run. Manual clusters, earlier
-`0.1.0-alpha.2` clusters, and foreign registrations are not adopted. Foreign
-apps block reset rather than being removed.
+explicitly passed; remove it after the intended run. Manual clusters,
+clusters without proven FabricLift ownership, and foreign registrations are not
+adopted. Foreign apps block reset rather than being removed.
 
 Native uninstall can permanently delete the old data root and app data even
 without `-DeleteLog`. Logs stay at their original paths if native uninstall

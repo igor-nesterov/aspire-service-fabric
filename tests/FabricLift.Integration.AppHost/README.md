@@ -13,14 +13,14 @@ dotnet pack src/ServiceFabric.Aspire.Hosting/ServiceFabric.Aspire.Hosting.csproj
 ```
 
 By default the runner tests
-`artifacts/lifecycle-candidate/ServiceFabric.Aspire.Hosting.0.1.0-alpha.3.nupkg`.
+`artifacts/lifecycle-candidate/ServiceFabric.Aspire.Hosting.17.0.1-preview.1.nupkg`.
 Use `-PackagePath` for another copy of that package and optionally
 `-PackageSha256` with an independently recorded digest to pin an exact build.
 Without a pin, the runner reports the staged candidate's SHA-256 but does not
 establish provenance. In either case it checks NuGet's SHA-512 against the
 candidate and verifies the restored and runtime DLLs against the archive.
-This runner uses the supplied local `0.1.0-alpha.3` package, not a published
-copy. The earlier public `0.1.0-alpha.2` package does not support overwrite.
+This runner consumes the supplied locally built `17.0.1-preview.1` package.
+It does not validate the published NuGet copy, if one exists.
 
 ```powershell
 # Read-only: existing local native cluster must have exactly the 1/2/1 topology.

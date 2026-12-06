@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
 $repo = Split-Path $PSScriptRoot
-$packageName = 'ServiceFabric.Aspire.Hosting.0.1.0-alpha.3.nupkg'
+$packageName = 'ServiceFabric.Aspire.Hosting.17.0.1-preview.1.nupkg'
 if (-not $PackagePath) {
     $PackagePath = Join-Path $repo "artifacts/lifecycle-candidate/$packageName"
 }
@@ -372,8 +372,8 @@ $nugetConfig = Join-Path $scratch 'NuGet.Config'
 $restoreOptions = @('--configfile', $nugetConfig, '--packages', $cache, '--no-http-cache', '-p:NuGetAudit=false')
 Invoke-LocalBuild (@('restore', $project) + $restoreOptions)
 $assets = Get-Content -LiteralPath (Join-Path $projectDir 'obj/project.assets.json') -Raw | ConvertFrom-Json -AsHashtable
-$library = $assets.libraries['ServiceFabric.Aspire.Hosting/0.1.0-alpha.3']
-$restored = Join-Path $cache 'servicefabric.aspire.hosting/0.1.0-alpha.3'
+$library = $assets.libraries['ServiceFabric.Aspire.Hosting/17.0.1-preview.1']
+$restored = Join-Path $cache 'servicefabric.aspire.hosting/17.0.1-preview.1'
 $restoredPackage = Join-Path $restored $packageName.ToLowerInvariant()
 $restoredDll = Join-Path $restored 'lib/net10.0/ServiceFabric.Aspire.Hosting.dll'
 if ($null -eq $library -or $library.type -cne 'package' -or $library.sha512 -cne $packageSha512 -or
