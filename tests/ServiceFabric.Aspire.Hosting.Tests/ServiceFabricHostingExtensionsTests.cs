@@ -278,6 +278,28 @@ public sealed class ServiceFabricHostingExtensionsTests
 
     [TestMethod]
     [TestCategory("Portable")]
+    public void PrebuiltApplicationExposesItsNonNullableOriginalPackagePath()
+    {
+        var builder = CreateBuilder();
+        const string path = "guest package";
+        var app = builder
+            .AddServiceFabricCluster("fabric")
+            .AddServiceFabricApplication("guest", "fabric:/Guest", path)
+            .Resource;
+
+        Assert.AreEqual(Path.GetFullPath(path, builder.AppHostDirectory), app.PackagePath);
+        Assert.IsNull(app.ProjectPath);
+        var packagePath = typeof(ServiceFabricApplicationResource).GetProperty(
+            nameof(ServiceFabricApplicationResource.PackagePath)
+        )!;
+        Assert.AreEqual(
+            System.Reflection.NullabilityState.NotNull,
+            new System.Reflection.NullabilityInfoContext().Create(packagePath).ReadState
+        );
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
     public void ApplicationCannotNameAnotherFabricAuthority()
     {
         var cluster = CreateBuilder().AddServiceFabricCluster("fabric");
@@ -455,6 +477,120 @@ public sealed class ServiceFabricHostingExtensionsTests
 
     [TestMethod]
     [TestCategory("Portable")]
+    public void ServiceFabricProjectRegistersOnlyAnApplicationWithNormalizedSource()
+    {
+        var builder = CreateBuilder();
+        var cluster = builder.AddServiceFabricCluster("fabric");
+        var path = Path.Combine("apps", "..", "Guest App.sfproj");
+        var before = builder.Resources.Count();
+
+        var app = cluster.AddServiceFabricProject("guest", "fabric:/GuestApp", path).Resource;
+
+        Assert.AreEqual(before + 1, builder.Resources.Count());
+        Assert.AreEqual("fabric:/GuestApp", app.ApplicationName);
+        Assert.AreEqual(Path.GetFullPath(path, builder.AppHostDirectory), app.ProjectPath);
+        Assert.AreEqual("Release", app.Configuration);
+        var exception = Assert.ThrowsExactly<InvalidOperationException>(() => _ = app.PackagePath);
+        Assert.AreEqual(
+            "Project-backed applications do not have a prebuilt package path.",
+            exception.Message
+        );
+        Assert.AreSame(
+            cluster.Resource,
+            app.Annotations.OfType<ResourceRelationshipAnnotation>().Single().Resource
+        );
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void ProjectAndPrebuiltApplicationsShareCaseInsensitiveUriCheck()
+    {
+        var cluster = CreateBuilder().AddServiceFabricCluster("fabric");
+        cluster.AddServiceFabricProject("guest", "fabric:/GuestApp", "Guest.sfproj");
+
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            cluster.AddServiceFabricApplication("other", "fabric:/guestapp", "prebuilt.sfpkg")
+        );
+
+        Assert.AreEqual("applicationName", exception.ParamName);
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void ProjectAndPrebuiltApplicationsShareCaseInsensitiveResourceNameCheck()
+    {
+        var cluster = CreateBuilder().AddServiceFabricCluster("fabric");
+        cluster.AddServiceFabricApplication("guest", "fabric:/First", "prebuilt.sfpkg");
+
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            cluster.AddServiceFabricProject("Guest", "fabric:/Second", "Guest.sfproj")
+        );
+
+        Assert.AreEqual("name", exception.ParamName);
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void ServiceFabricProjectRejectsNonSfprojAndUnsafePathCharacters()
+    {
+        var cluster = CreateBuilder().AddServiceFabricCluster("fabric");
+
+        var wrongExtension = Assert.ThrowsExactly<ArgumentException>(() =>
+            cluster.AddServiceFabricProject("guest", "fabric:/Guest", "Guest.csproj")
+        );
+        var unsafePath = Assert.ThrowsExactly<ArgumentException>(() =>
+            cluster.AddServiceFabricProject("guest", "fabric:/Guest", "Guest%;.sfproj")
+        );
+        var quotedPath = Assert.ThrowsExactly<ArgumentException>(() =>
+            cluster.AddServiceFabricProject("guest", "fabric:/Guest", "Guest\" App.sfproj")
+        );
+
+        Assert.AreEqual("projectPath", wrongExtension.ParamName);
+        Assert.AreEqual("projectPath", unsafePath.ParamName);
+        Assert.AreEqual("projectPath", quotedPath.ParamName);
+        Assert.IsFalse(
+            cluster.ApplicationBuilder.Resources.OfType<ServiceFabricApplicationResource>().Any()
+        );
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void ServiceFabricProjectConfigurationRejectsMsbuildSeparators()
+    {
+        var cluster = CreateBuilder().AddServiceFabricCluster("fabric");
+
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            cluster.AddServiceFabricProject(
+                "guest",
+                "fabric:/Guest",
+                "Guest.sfproj",
+                configuration: "Release;Other"
+            )
+        );
+
+        Assert.AreEqual("configuration", exception.ParamName);
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void ServiceFabricProjectRejectsDuplicateParametersIgnoringCase()
+    {
+        var cluster = CreateBuilder().AddServiceFabricCluster("fabric");
+        var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["GuestPlacement"] = "NodeTypeName == Worker",
+            ["guestplacement"] = "NodeTypeName == Other",
+        };
+
+        var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+            cluster.AddServiceFabricProject("guest", "fabric:/Guest", "Guest.sfproj", parameters)
+        );
+
+        Assert.AreEqual("parameters", exception.ParamName);
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
     public void PublishModeDoesNotRegisterBackgroundWorker()
     {
         var builder = DistributedApplication.CreateBuilder(
@@ -485,6 +621,151 @@ public sealed class ServiceFabricHostingExtensionsTests
                 && descriptor.ImplementationFactory?.Method.DeclaringType?.Assembly
                     == typeof(ServiceFabricClusterResource).Assembly
             )
+        );
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void PublishModeRegistersMissingProjectWithoutPackagingOrPublishingIt()
+    {
+        var builder = DistributedApplication.CreateBuilder(
+            new DistributedApplicationOptions
+            {
+                Args = ["--publisher", "manifest"],
+                DisableDashboard = true,
+            }
+        );
+        var cluster = builder.AddServiceFabricCluster("fabric");
+
+        var application = cluster.AddServiceFabricProject(
+            "guest",
+            "fabric:/Guest",
+            "Missing.sfproj",
+            configuration: "Debug"
+        );
+
+        Assert.AreEqual("Debug", application.Resource.Configuration);
+        Assert.IsTrue(
+            application.Resource.Annotations.OfType<ManifestPublishingCallbackAnnotation>().Any()
+        );
+        Assert.IsFalse(
+            builder.Services.Any(descriptor =>
+                descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationFactory?.Method.DeclaringType?.Assembly
+                    == typeof(ServiceFabricClusterResource).Assembly
+            )
+        );
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void ServiceFabricProjectInitialSnapshotOmitsParameterValuesAndPreservesCustomConfiguration()
+    {
+        var cluster = CreateBuilder().AddServiceFabricCluster("fabric");
+        var boundaryConfiguration = "R" + new string('a', 61) + "-_";
+
+        var application = cluster.AddServiceFabricProject(
+            "guest",
+            "fabric:/OriginalProject",
+            "Guest.sfproj",
+            new Dictionary<string, string>
+            {
+                ["GuestPlacement"] = "NodeTypeName == Worker",
+                ["SecretToken"] = "not-dashboard-data",
+            },
+            configuration: boundaryConfiguration
+        );
+
+        Assert.AreEqual(boundaryConfiguration, application.Resource.Configuration);
+        var initialState = application
+            .Resource.Annotations.OfType<ResourceSnapshotAnnotation>()
+            .Single()
+            .InitialSnapshot;
+        CollectionAssert.DoesNotContain(
+            initialState.Properties.Select(property => property.Value?.ToString()).ToArray(),
+            "not-dashboard-data"
+        );
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void ServiceFabricProjectConfigurationRejectsEmptyOverlongWhitespaceAndNonAsciiValues()
+    {
+        var cluster = CreateBuilder().AddServiceFabricCluster("fabric");
+        var invalidConfigurations = new[]
+        {
+            "",
+            "R" + new string('a', 64),
+            "Release Build",
+            "Release/x64",
+            $"Releas{(char)0xE9}",
+        };
+
+        foreach (var invalid in invalidConfigurations)
+        {
+            var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+                cluster.AddServiceFabricProject(
+                    "guest",
+                    "fabric:/Guest",
+                    "Guest.sfproj",
+                    configuration: invalid
+                )
+            );
+            Assert.AreEqual("configuration", exception.ParamName);
+        }
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void ServiceFabricProjectRejectsUncAdsShortAliasAndTrailingSpaceDirectory()
+    {
+        var cluster = CreateBuilder().AddServiceFabricCluster("fabric");
+        var unsafePaths = new[]
+        {
+            @"\\localhost\share\Guest.sfproj",
+            @"C:\Temp\Guest.sfproj:alt.sfproj",
+            @"C:\PROGRA~1\Guest.sfproj",
+            @"C:\Temp\Bad Dir \Guest.sfproj",
+        };
+
+        foreach (var unsafePath in unsafePaths)
+        {
+            var exception = Assert.ThrowsExactly<ArgumentException>(() =>
+                cluster.AddServiceFabricProject("guest", "fabric:/Guest", unsafePath)
+            );
+            Assert.AreEqual("projectPath", exception.ParamName);
+        }
+
+        Assert.IsFalse(
+            cluster.ApplicationBuilder.Resources.OfType<ServiceFabricApplicationResource>().Any()
+        );
+    }
+
+    [TestMethod]
+    [TestCategory("Portable")]
+    public void ServiceFabricProjectRejectsTrailingDotLeafSpaceAndPartiallyRootedPaths()
+    {
+        var cluster = CreateBuilder().AddServiceFabricCluster("fabric");
+        var invalidPaths = new[]
+        {
+            @"C:\Temp\Dir.\Guest.sfproj",
+            @"C:\Temp\Guest.sfproj.",
+            @"C:\Temp\Guest.sfproj ",
+            @"C:Guest.sfproj",
+            @"\Guest.sfproj",
+        };
+
+        foreach (var invalidPath in invalidPaths)
+        {
+            var exception = Assert.ThrowsExactly<ArgumentException>(
+                () => cluster.AddServiceFabricProject("guest", "fabric:/Guest", invalidPath),
+                $"Expected AddServiceFabricProject to reject '{invalidPath}'."
+            );
+            Assert.AreEqual("projectPath", exception.ParamName);
+        }
+
+        Assert.IsFalse(
+            cluster.ApplicationBuilder.Resources.OfType<ServiceFabricApplicationResource>().Any()
         );
     }
 

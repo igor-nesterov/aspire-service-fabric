@@ -1,7 +1,4 @@
-using System.ComponentModel;
 using System.Runtime.Versioning;
-using System.Text;
-using System.Text.Json;
 using Aspire.Hosting.ApplicationModel;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -47,7 +44,12 @@ internal sealed class FabricLiftWorker(
             logger.LogWarning("FabricLift: {Reason}", failure.Message);
             await PublishClusterFailureAsync(failure.Message).ConfigureAwait(false);
         }
-        catch (Exception exception) when (IsProcessFailure(exception))
+        catch (FabricLiftPreparationFailure failure)
+        {
+            logger.LogWarning("FabricLift: {Reason}", failure.Message);
+            await PublishClusterFailureAsync(failure.Message).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (FabricLiftProcess.IsFailure(exception))
         {
             logger.LogWarning(
                 "FabricLift setup failed. Check the Windows prerequisites, selected cluster mode and SDK installation."
@@ -79,6 +81,10 @@ internal sealed class FabricLiftWorker(
             return;
         }
 
+        // Project-backed runs finish every build and offline validation before touching the cluster.
+        var prepared = await FabricLiftPreparation
+            .PrepareAsync(cluster, process, token)
+            .ConfigureAwait(false);
         var pin = cluster.ManifestSha256;
         string? generationId = null;
         if (cluster.Mode == ServiceFabricClusterMode.Fresh)
@@ -123,7 +129,7 @@ internal sealed class FabricLiftWorker(
                     )
                     .ConfigureAwait(false);
             }
-            catch (Exception exception) when (IsProcessFailure(exception))
+            catch (Exception exception) when (FabricLiftProcess.IsFailure(exception))
             {
                 logger.LogDebug(
                     "FabricLift could not observe the local cluster. Observation will retry."
@@ -150,7 +156,13 @@ internal sealed class FabricLiftWorker(
                     {
                         var deployment = await process
                             .InvokeAsync(
-                                Request("deploy", pin, app, generationId: generationId),
+                                Request(
+                                    "deploy",
+                                    pin,
+                                    app,
+                                    generationId: generationId,
+                                    prepared: prepared.GetValueOrDefault(app)
+                                ),
                                 token
                             )
                             .ConfigureAwait(false);
@@ -179,7 +191,7 @@ internal sealed class FabricLiftWorker(
                         // Submission succeeded even if placement timed out. Poll ownership and readiness without redeploying.
                         ownedDeployments.Add(app.ApplicationName, deploymentId);
                     }
-                    catch (Exception exception) when (IsProcessFailure(exception))
+                    catch (Exception exception) when (FabricLiftProcess.IsFailure(exception))
                     {
                         failedDeployments.Add(app);
                         await _state
@@ -210,7 +222,8 @@ internal sealed class FabricLiftWorker(
         string? pin = null,
         ServiceFabricApplicationResource? app = null,
         IReadOnlyDictionary<string, string>? ownedDeployments = null,
-        string? generationId = null
+        string? generationId = null,
+        FabricLiftPreparation.PreparedApplication? prepared = null
     ) =>
         new(
             operation,
@@ -220,12 +233,15 @@ internal sealed class FabricLiftWorker(
             cluster.Roots?.Data,
             cluster.Roots?.Log,
             pin,
-            app?.PackagePath,
+            prepared?.PackagePath
+                ?? (app?.Source as ServiceFabricApplicationResource.PrebuiltPackage)?.Path,
             app?.ApplicationName,
             app?.Parameters,
             ownedDeployments,
             operation == "fresh" ? cluster.DedicatedOverwrite : null,
-            generationId
+            generationId,
+            prepared?.PackageSha256,
+            PackageTreeSha256: prepared?.PackageTreeSha256
         );
 
     private async Task PublishClusterFailureAsync(string reason)
@@ -237,14 +253,4 @@ internal sealed class FabricLiftWorker(
 
         await _state.PublishFailureAsync(cluster, reason).ConfigureAwait(false);
     }
-
-    private static bool IsProcessFailure(Exception exception) =>
-        exception
-            is IOException
-                or UnauthorizedAccessException
-                or Win32Exception
-                or InvalidOperationException
-                or JsonException
-                or DecoderFallbackException
-                or TimeoutException;
 }

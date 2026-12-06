@@ -32,10 +32,17 @@ switch (config["Mode"])
         );
 }
 
-cluster.AddServiceFabricApplication(
+cluster.AddServiceFabricProject(
     "guest",
     "fabric:/FabricLiftGuest",
-    Path.Combine(AppContext.BaseDirectory, "GuestPackage"),
+    "../FabricLift.GuestApp/FabricLift.GuestApp.sfproj",
+    new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == Worker" }
+);
+
+cluster.AddServiceFabricProject(
+    "second",
+    "fabric:/FabricLiftSecond",
+    "../FabricLift.SecondApp/FabricLift.SecondApp.sfproj",
     new Dictionary<string, string> { ["GuestPlacement"] = "NodeTypeName == Worker" }
 );
 

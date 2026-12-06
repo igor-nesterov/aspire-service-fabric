@@ -219,6 +219,53 @@ public static class ServiceFabricHostingExtensions
     )
     {
         ArgumentNullException.ThrowIfNull(cluster);
+        ArgumentException.ThrowIfNullOrWhiteSpace(packagePath);
+        return AddApplication(
+            cluster,
+            name,
+            applicationName,
+            parameters,
+            new ServiceFabricApplicationResource.PrebuiltPackage(
+                Path.GetFullPath(packagePath, cluster.ApplicationBuilder.AppHostDirectory)
+            )
+        );
+    }
+
+    /// <summary>Registers a Service Fabric project to package only when deployment is enabled.</summary>
+    public static IResourceBuilder<ServiceFabricApplicationResource> AddServiceFabricProject(
+        this IResourceBuilder<ServiceFabricClusterResource> cluster,
+        string name,
+        string applicationName,
+        string projectPath,
+        IReadOnlyDictionary<string, string>? parameters = null,
+        string configuration = "Release"
+    )
+    {
+        ArgumentNullException.ThrowIfNull(cluster);
+        FabricLiftProject.CheckConfiguration(configuration);
+        return AddApplication(
+            cluster,
+            name,
+            applicationName,
+            parameters,
+            new ServiceFabricApplicationResource.Project(
+                FabricLiftProject.Normalize(
+                    projectPath,
+                    cluster.ApplicationBuilder.AppHostDirectory
+                ),
+                configuration
+            )
+        );
+    }
+
+    private static IResourceBuilder<ServiceFabricApplicationResource> AddApplication(
+        IResourceBuilder<ServiceFabricClusterResource> cluster,
+        string name,
+        string applicationName,
+        IReadOnlyDictionary<string, string>? parameters,
+        ServiceFabricApplicationResource.ApplicationSource source
+    )
+    {
         GuardResourceName(name);
         const string prefix = "fabric:/";
         if (
@@ -233,7 +280,6 @@ public static class ServiceFabricHostingExtensions
             );
         }
 
-        ArgumentException.ThrowIfNullOrWhiteSpace(packagePath);
         GuardAvailableName(cluster.ApplicationBuilder, name);
         if (
             cluster.Resource.Applications.Any(app =>
@@ -275,7 +321,7 @@ public static class ServiceFabricHostingExtensions
         var application = new ServiceFabricApplicationResource(
             name,
             applicationName,
-            Path.GetFullPath(packagePath, cluster.ApplicationBuilder.AppHostDirectory),
+            source,
             copiedParameters.ToImmutable()
         );
         var resource = cluster

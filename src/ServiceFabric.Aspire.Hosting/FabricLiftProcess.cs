@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
@@ -9,7 +10,6 @@ using Microsoft.Extensions.Logging;
 
 namespace ServiceFabric.Aspire.Hosting;
 
-[SupportedOSPlatform("windows")]
 internal sealed class FabricLiftProcess : IDisposable
 {
     private const string ScriptPrefix = "FabricLift.Scripts.";
@@ -27,6 +27,7 @@ internal sealed class FabricLiftProcess : IDisposable
     private readonly string _powerShell;
     private readonly ILogger _logger;
 
+    [SupportedOSPlatform("windows")]
     internal FabricLiftProcess(ILogger logger)
     {
         _logger = logger;
@@ -41,6 +42,7 @@ internal sealed class FabricLiftProcess : IDisposable
 
         _powerShell = Path.Combine(system, "WindowsPowerShell", "v1.0", "powershell.exe");
         _scriptDirectory = Path.Combine(profile, $"FabricLift-{Guid.NewGuid():N}");
+        AssertNoReparsePath(_scriptDirectory);
         using var identity = WindowsIdentity.GetCurrent();
         var owner =
             identity.User
@@ -68,6 +70,76 @@ internal sealed class FabricLiftProcess : IDisposable
             throw;
         }
     }
+
+    internal string NewPackageOutput()
+    {
+        var output = Path.Combine(_scriptDirectory, $"package-{Guid.NewGuid():N}");
+        if (!FabricLiftProject.IsSafeFullPath(output))
+        {
+            throw new FabricLiftPreparationFailure(
+                "The private package output path is not safe for Service Fabric MSBuild targets."
+            );
+        }
+
+        AssertNoReparsePath(output);
+        // Leave the leaf absent: upstream Package's first cleanup runs rmdir /S if it exists.
+        if (Path.Exists(output))
+        {
+            throw new FabricLiftPreparationFailure("Private package output already exists.");
+        }
+
+        return output;
+    }
+
+    internal static void AssertNoReparsePath(string path)
+    {
+        var ancestors = new Stack<string>();
+        for (string? entry = path; entry is not null; entry = Path.GetDirectoryName(entry))
+        {
+            ancestors.Push(entry);
+        }
+
+        foreach (var entry in ancestors)
+        {
+            try
+            {
+                AssertNotReparse(entry);
+            }
+            catch (Exception exception)
+                when (exception is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // The output leaf must not exist before packaging.
+            }
+        }
+    }
+
+    private static void AssertNotReparse(string path)
+    {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new IOException("FabricLift path contains a reparse point.");
+        }
+    }
+
+    internal bool OwnsPackageSnapshot(string? path) =>
+        path is not null
+        && Path.IsPathFullyQualified(path)
+        && Path.GetFullPath(path)
+            .StartsWith(
+                _scriptDirectory + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase
+            );
+
+    internal static bool IsFailure(Exception exception) =>
+        exception
+            is IOException
+                or UnauthorizedAccessException
+                or Win32Exception
+                or InvalidOperationException
+                or AggregateException
+                or JsonException
+                or DecoderFallbackException
+                or TimeoutException;
 
     internal async Task<FabricLiftProtocol.Response> InvokeAsync(
         FabricLiftProtocol.Request request,
@@ -166,19 +238,36 @@ internal sealed class FabricLiftProcess : IDisposable
         }
         finally
         {
-            if (!process.HasExited)
-            {
-                try
-                {
-                    process.Kill(entireProcessTree: true);
-                }
-                catch (InvalidOperationException) when (process.HasExited)
-                {
-                    // Process exited between the check and Kill.
-                }
+            await StopProcessTreeAsync(process).ConfigureAwait(false);
+        }
+    }
 
-                await process.WaitForExitAsync().ConfigureAwait(false);
-            }
+    internal static async Task StopProcessTreeAsync(Process process)
+    {
+        if (process.HasExited)
+        {
+            return;
+        }
+
+        try
+        {
+            process.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException) when (process.HasExited)
+        {
+            // Process exited between the check and Kill.
+        }
+
+        using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            await process.WaitForExitAsync(shutdown.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw new TimeoutException(
+                "FabricLift child process did not exit after tree termination."
+            );
         }
     }
 
@@ -238,11 +327,68 @@ internal sealed class FabricLiftProcess : IDisposable
     {
         try
         {
-            Directory.Delete(_scriptDirectory, recursive: true);
+            if (TryDeleteOwnedDirectory(_scriptDirectory))
+            {
+                return;
+            }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            _logger.LogWarning("Could not clean up the private FabricLift script directory.");
+            // Never clean up a root or ancestor that is a reparse point.
         }
+
+        _logger.LogWarning("Could not clean up the private FabricLift script directory.");
+    }
+
+    private static bool TryDeleteOwnedDirectory(string root)
+    {
+        AssertNoReparsePath(root);
+        var complete = true;
+        var entries = new Stack<(string Path, bool Expanded)>();
+        entries.Push((root, false));
+        while (entries.TryPop(out var entry))
+        {
+            try
+            {
+                if (entry.Path != root)
+                {
+                    // Recheck parents before touching separately queued descendants.
+                    AssertNoReparsePath(Path.GetDirectoryName(entry.Path)!);
+                }
+
+                var attributes = File.GetAttributes(entry.Path);
+                var reparse = (attributes & FileAttributes.ReparsePoint) != 0;
+                if (reparse && entry.Path == root)
+                {
+                    throw new IOException("FabricLift cleanup root is a reparse point.");
+                }
+
+                if ((attributes & FileAttributes.Directory) == 0)
+                {
+                    File.Delete(entry.Path);
+                }
+                else if (reparse || entry.Expanded)
+                {
+                    // Nonrecursive removal unlinks a directory junction, leaving its target alone.
+                    Directory.Delete(entry.Path, recursive: false);
+                }
+                else
+                {
+                    entries.Push((entry.Path, true));
+                    foreach (var child in Directory.EnumerateFileSystemEntries(entry.Path))
+                    {
+                        entries.Push((child, false));
+                    }
+                }
+            }
+            catch (Exception exception)
+                when (exception is IOException or UnauthorizedAccessException)
+            {
+                // One undeletable entry must not strand sibling packages.
+                complete = false;
+            }
+        }
+
+        return complete;
     }
 }

@@ -8,5 +8,7 @@
   <Folder Name="/samples/">
     <Project Path="samples/FabricLift.AppHost/FabricLift.AppHost.csproj" />
     <Project Path="samples/FabricLift.Guest/FabricLift.Guest.csproj" />
+    <Project Path="samples/FabricLift.GuestApp/FabricLift.GuestApp.sfproj" />
+    <Project Path="samples/FabricLift.SecondApp/FabricLift.SecondApp.sfproj" />
   </Folder>
 </Solution>
