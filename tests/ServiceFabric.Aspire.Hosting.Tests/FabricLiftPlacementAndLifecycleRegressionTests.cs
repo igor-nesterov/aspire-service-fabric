@@ -584,9 +584,18 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
                     $script:MockUdpPorts | ForEach-Object { [pscustomobject]@{ LocalAddress = '0.0.0.0'; LocalPort = $_ } }
                 }
 
-                $origSystemRoot = $env:SystemRoot
+                $readRanges = ${function:Get-FabricLiftHostPortRanges}
+                function Get-FabricLiftHostPortRanges {
+                    # Redirect only the executable lookup; the hosted CLR still needs its real SystemRoot.
+                    function Join-Path([string] $Path, [string] $ChildPath) {
+                        if ($Path -cne $env:SystemRoot -or $ChildPath -cne 'System32\netsh.exe') {
+                            return Microsoft.PowerShell.Management\Join-Path -Path $Path -ChildPath $ChildPath
+                        }
+                        return $fakeNetsh
+                    }
+                    & $readRanges
+                }
                 try {
-                    $env:SystemRoot = $fakeWin
                     $env:FABRICLIFT_FAKE_NETSH_MODE = 'clean'
                     Assert-FabricLiftFreshPorts @([pscustomobject]@{ name = 'NodeType0'; count = 1 })
 
@@ -620,7 +629,6 @@ public sealed class FabricLiftPlacementAndLifecycleRegressionTests
                     }
                     $script:MockUdpPorts = @()
                 } finally {
-                    $env:SystemRoot = $origSystemRoot
                     Remove-Item Env:\FABRICLIFT_FAKE_NETSH_MODE -ErrorAction SilentlyContinue
                 }
 
