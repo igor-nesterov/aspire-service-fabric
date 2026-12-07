@@ -273,12 +273,12 @@ public sealed class FabricLiftWave1RetirementChallengeTests
         var model =
             provider.GetService<DistributedApplicationModel>()
             ?? new DistributedApplicationModel(builder.Resources);
-        var workerDescriptor = builder.Services.Single(descriptor =>
-            descriptor.ServiceType == typeof(IHostedService)
-            && descriptor.ImplementationFactory?.Method.DeclaringType?.Assembly
-                == typeof(ServiceFabricClusterResource).Assembly
+        // The work junction is rejected in script preflight before any native operation.
+        using var worker = FabricLiftWorkerFixture.Create(
+            cluster.Resource,
+            notifications,
+            static () => true
         );
-        var worker = (IHostedService)workerDescriptor.ImplementationFactory!(provider);
 
         await builder.Eventing.PublishAsync(
             new AfterResourcesCreatedEvent(provider, model),

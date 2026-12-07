@@ -143,6 +143,27 @@ Application-only changes, application or type collisions, and health changes
 never trigger reset. See [live results](../README.md#what-has-run) and the
 [separate reset checks](../tests/FabricLift.Integration.AppHost/README.md#separate-live-lifecycle-checks).
 
+### Choose dedicated AppHost elevation
+
+Dedicated mode, including reuse, requires administrator rights. For F5 or
+`dotnet run`, start AppHost from an Administrator terminal or debugger. The
+sample's default, `RequireElevatedAppHost`, does not prompt. To opt into a
+Windows UAC prompt instead, configure the dedicated cluster once:
+
+```csharp
+cluster.UseDedicatedCluster(@"C:\FL\Work", @"C:\FL\Data", @"C:\FL\Log")
+       .WithElevation(ServiceFabricElevationMode.PromptForAppHost);
+```
+
+Build first and run
+`.\FabricLift.AppHost.exe --fabriclift-standalone=true` directly from its
+output directory in a clean interactive Windows shell. Configure the sample
+in AppHost code or local settings, not through environment overrides or
+extra arguments. Use only trusted
+AppHosts and projects: after UAC consent the **whole replacement AppHost**
+runs as Administrator. Debugger sessions do not transfer to it. See
+[launch requirements](../README.md#dedicated-apphost-elevation).
+
 ## Prepare a dedicated host
 
 Use an **elevated 64-bit Windows PowerShell 5.1** on a clean, isolated host.

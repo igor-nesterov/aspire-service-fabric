@@ -66,7 +66,8 @@ first. It covers the supported Service Fabric runtime (**11.3.365.1**), SDK
 Reserve it for this cluster, keep your source code and existing data elsewhere,
 and use the same three paths on later runs. Observe mode needs none of them.
 
-Run the AppHost elevated. Add this **before** `builder.Build().Run()`:
+Start AppHost as Administrator (no automatic prompt by default). Add this
+**before** `builder.Build().Run()`:
 
 ```csharp
 cluster.UseDedicatedCluster(
@@ -93,6 +94,35 @@ private output rather than overwriting your project's package folder. If either
 project fails to build or either package fails native validation, **the cluster
 is left unchanged**. Use trusted projects: MSBuild runs their targets with the
 AppHost user's permissions.
+
+### Dedicated AppHost elevation
+
+`UseDedicatedCluster(...)` requires an elevated AppHost even for reuse. An
+unelevated default run reports failed resources in the dashboard without
+building packages or changing the cluster. The default policy is
+`RequireElevatedAppHost`; no extra call is needed. To opt into a Windows
+UAC prompt instead, add this after `UseDedicatedCluster(...)`:
+
+```csharp
+cluster.WithElevation(ServiceFabricElevationMode.PromptForAppHost);
+```
+
+For opt-in prompting, use a clean, interactive Windows terminal with no
+custom environment or redirection. From the build output directory on fixed
+local NTFS (use the same path casing), launch the unbundled AppHost EXE directly, passing only
+`--fabriclift-standalone=true`. Keep the sibling DLL, `.deps.json`,
+`.runtimeconfig.json` and original project in place. Use installed `cmd.exe`,
+Windows PowerShell or PowerShell 7. Network, redirected, symlink/junction and
+download-marked build paths are not supported.
+
+UAC approval starts a **new, entirely elevated AppHost**; the original stops
+before hosted services enter `StartAsync` and can exit with a nonzero code
+even after a successful handoff. AppHost setup, Aspire pre-start hooks and
+other `StartingAsync` callbacks can run in both processes. Trust the AppHost,
+its dependencies, projects, and local configuration. Approval does not prove
+readiness: check the new process output. There is no debugger handoff. For F5, `dotnet run`, `dotnet
+watch`, or `aspire run`, use the manual policy and launch from an elevated
+terminal or debugger. Observe, existing, bundle, and manifest modes never prompt.
 
 ### Reuse or recreate?
 

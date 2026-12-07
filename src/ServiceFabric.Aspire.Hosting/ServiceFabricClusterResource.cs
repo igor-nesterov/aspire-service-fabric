@@ -18,6 +18,9 @@ public sealed class ServiceFabricClusterResource : Resource
     public ImmutableArray<ServiceFabricNodeType> NodeTypes { get; }
     public ServiceFabricClusterMode Mode { get; private set; }
 
+    /// <summary>Gets the selected dedicated cluster elevation policy. Defaults to no prompt.</summary>
+    public ServiceFabricElevationMode ElevationMode { get; private set; }
+
     internal string? ManifestSha256 { get; private set; }
     internal FabricLiftProtocol.Roots? Roots { get; private set; }
     internal string? DedicatedOverwrite { get; private set; }
@@ -32,6 +35,25 @@ public sealed class ServiceFabricClusterResource : Resource
         }
 
         DedicatedOverwrite = force ? "force" : "configuration";
+    }
+
+    internal void SetDedicatedElevation(ServiceFabricElevationMode mode)
+    {
+        if (Mode != ServiceFabricClusterMode.Fresh)
+        {
+            throw new InvalidOperationException("Call UseDedicatedCluster before WithElevation.");
+        }
+
+        if (!Enum.IsDefined(mode))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(mode),
+                mode,
+                "Select a defined elevation mode."
+            );
+        }
+
+        ElevationMode = mode;
     }
 
     internal void SelectMode(
