@@ -53,7 +53,7 @@ static void begin_data_tests(void)
         case 6: c.pid = 0; break;
         case 7: c.id_bytes = 65; break;
         case 8: c.id = L"00000000000000000000000000000000"; break;
-        case 9: c.id = L"0123456789abcdef\000123456789abcdef"; break;
+        case 9: c.id = L"0123456789abcdef\0" L"123456789abcdef"; break;
         case 10: c.id = L"0123456789abcdeF0123456789abcdef"; break;
         case 11: fake.pid = 18; break;
         case 12: fake.rng_fails = TRUE; break;
