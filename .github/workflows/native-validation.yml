@@ -1,0 +1,41 @@
+name: Native bootstrap compile check
+
+on:
+  pull_request:
+    paths:
+      - 'native/FabricLift.Elevation.Bootstrap/**'
+      - '.github/workflows/native-validation.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compile with x64 MSVC and inspect both images without running them
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vcvars = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvars64.bat'
+          if ($LASTEXITCODE -ne 0 -or @($vcvars).Count -ne 1 -or -not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
+            throw 'Expected one installed x64 Visual C++ toolchain.'
+          }
+          & $env:ComSpec /d /c ('call "{0}" && python -I -B native\FabricLift.Elevation.Bootstrap\build.py --compile-only "%RUNNER_TEMP%\fabriclift-native"' -f $vcvars)
+          exit $LASTEXITCODE
+
+      - name: Retain inspected images for a separate ordinary-user test
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-validation-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/fabriclift-native/fabriclift-elevation-bootstrap.exe
+            ${{ runner.temp }}/fabriclift-native/policy-tests.exe
+          if-no-files-found: error
+          retention-days: 3

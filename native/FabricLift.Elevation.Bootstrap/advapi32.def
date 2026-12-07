@@ -1,0 +1,14 @@
+LIBRARY ADVAPI32.dll
+EXPORTS
+    ConvertStringSidToSidW
+    EqualSid
+    GetAce
+    GetSecurityDescriptorDacl
+    GetSecurityDescriptorOwner
+    GetSecurityInfo
+    GetSidLengthRequired
+    IsValidAcl
+    IsValidSecurityDescriptor
+    IsValidSid
+    IsWellKnownSid
+    RegGetValueW

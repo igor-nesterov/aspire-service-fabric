@@ -1,0 +1,6 @@
+LIBRARY bcrypt.dll
+EXPORTS
+    BCryptCreateHash
+    BCryptDestroyHash
+    BCryptFinishHash
+    BCryptHashData
