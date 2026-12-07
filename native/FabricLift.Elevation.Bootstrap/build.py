@@ -47,21 +47,18 @@ def main():
             "/fixed:no", "/dynamicbase", "/highentropyva", "/nxcompat", "/dependentloadflag:0x800",
             "/manifest:embed", "/manifestuac:level='asInvoker' uiAccess='false'",
             "kernel32.lib", "advapi32.lib", "bcrypt.lib", "nt-readonly.lib"]
-        if not args.compile_only:
-            run(*command)
-            return
-        # Ask the linker which object referenced each import; this is evidence, not an allowlist.
-        trace = subprocess.run([*command, "/VERBOSE:LIB"], cwd=out, env=env,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-        if trace.returncode:
-            sys.stdout.write(trace.stdout)
-            trace.check_returncode()
-        lines = trace.stdout.splitlines()
-        for i, line in enumerate(lines):
-            if "warning " in line.lower():
-                print(line)
-            elif line.strip().startswith("Found __imp_") and i + 1 < len(lines):
-                print(f"{line.strip()}: {lines[i + 1].strip()}")
+        if args.compile_only:
+            command.append("/VERBOSE:LIB")
+        run(*command)
+        if args.compile_only:
+            # Compare direct application references to the imports in the linked image.
+            for source in (main_file, "policy.c", "install.c"):
+                obj = Path(source).with_suffix(".obj").name
+                symbols = subprocess.check_output(["dumpbin.exe", "/nologo", "/symbols", obj],
+                                                  cwd=out, env=env, text=True, errors="replace")
+                imports = sorted({line.split("__imp_", 1)[1].split()[0] for line in symbols.splitlines()
+                                  if "UNDEF" in line and "__imp_" in line})
+                print(f"Direct COFF imports ({obj}): {', '.join(imports)}", flush=True)
 
     compile_image("bootstrap.c", NAME)
     image = out / NAME
