@@ -1,0 +1,25 @@
+LIBRARY ADVAPI32.dll
+EXPORTS
+    AddAccessAllowedAce
+    CheckTokenMembership
+    ConvertStringSidToSidW
+    CreateWellKnownSid
+    EqualSid
+    GetAce
+    GetSecurityDescriptorDacl
+    GetSecurityDescriptorOwner
+    GetSecurityInfo
+    GetSidLengthRequired
+    GetTokenInformation
+    InitializeAcl
+    InitializeSecurityDescriptor
+    IsValidAcl
+    IsValidSecurityDescriptor
+    IsValidSid
+    IsWellKnownSid
+    OpenProcessToken
+    OpenThreadToken
+    RegGetValueW
+    SetSecurityDescriptorDacl
+    SetSecurityDescriptorGroup
+    SetSecurityDescriptorOwner

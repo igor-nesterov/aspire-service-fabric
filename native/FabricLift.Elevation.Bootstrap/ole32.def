@@ -1,0 +1,10 @@
+LIBRARY OLE32.dll
+EXPORTS
+    CoDisconnectObject
+    CoImpersonateClient
+    CoInitializeEx
+    CoInitializeSecurity
+    CoRegisterClassObject
+    CoRevertToSelf
+    CoRevokeClassObject
+    CoUninitialize

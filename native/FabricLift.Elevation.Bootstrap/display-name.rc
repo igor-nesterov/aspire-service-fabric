@@ -1,0 +1,6 @@
+// en-US. Fixed class display name only; no paths, substitutions or commands.
+LANGUAGE 9, 1
+STRINGTABLE
+BEGIN
+    101 "FabricLift Dedicated Deployment Helper"
+END
