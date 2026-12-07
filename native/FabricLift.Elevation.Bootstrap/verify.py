@@ -75,6 +75,11 @@ def check_pe(data, *, test_image=False):
     for name in ("kernel32", "advapi32", "bcrypt", "ntdll"):
         lines = Path(__file__).with_name(name + ".def").read_bytes().splitlines()
         expected[(name + ".dll").encode()] = sorted(line.strip() for line in lines[2:])
+    # __security_init_cookie seeds /GS from the process/thread IDs, time and counter.
+    # These four read-only calls are in the linked CRT, not the application objects.
+    expected[b"kernel32.dll"] = sorted(expected[b"kernel32.dll"] + [
+        b"GetCurrentProcessId", b"GetCurrentThreadId", b"GetSystemTimeAsFileTime", b"QueryPerformanceCounter",
+    ])
     if test_image:
         expected[b"advapi32.dll"].append(b"ConvertStringSecurityDescriptorToSecurityDescriptorW")
     actual = {}

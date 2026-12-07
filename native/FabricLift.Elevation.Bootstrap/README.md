@@ -1,8 +1,8 @@
 # FabricLift native installation diagnostic (Windows x64)
 
-**Build-validation status: blocked. No shippable binary or verified installation.**
-The freestanding images failed before entry (`0xC000007B`). The normal
-portable CRT link failed static loader-policy checks. See producer notes below.
+**Validation candidate only. No verified installation or privileged execution.**
+The hosted MSVC compile check and the ordinary-user runtime check are separate
+gates. Neither one tests a live machine installation.
 
 `fabriclift-elevation-bootstrap.exe --verify-install` answers one question:
 does **this running native image**, in its fixed machine installation, match
@@ -138,9 +138,13 @@ From repository root, with a **new external scratch directory**, run:
 py -3.11 -I -B native\FabricLift.Elevation.Bootstrap\build.py "%TEMP%\fabriclift-crt-check"
 ```
 
-This is a validation command, **not a known passing MSVC build**. It copies
-native inputs to scratch, uses normal `main`/CRT entry, `/MT /GS` and
-`/DEPENDENTLOADFLAG:0x800`, and never installs tools. It checks actual
+The build copies native inputs to scratch, keeps `/MT /GS` and
+`/DEPENDENTLOADFLAG:0x800`, and never installs tools. Its small entry point
+calls Microsoft's [`__security_init_cookie`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/security-init-cookie)
+before entering the diagnostic. Neither executable needs the full CRT
+argument, console or environment initialization. The four additional
+Kernel32 calls read the process ID, thread ID, system time and performance
+counter to initialize the security cookie. The verifier still checks actual
 imports, loader flags, security-cookie storage and `asInvoker`, then requires
 exact status/stdout/stderr from product `--help` before building or running
 the policy fixture. No later test masks startup failure. CRT imports are
