@@ -54,7 +54,7 @@ def main():
             "/entry:FabricLiftNativeStartup", "/include:_load_config_used", "/opt:ref",
             "/fixed:no", "/dynamicbase", "/highentropyva", "/nxcompat", "/dependentloadflag:0x800",
             "/manifest:embed", "/manifestuac:level='asInvoker' uiAccess='false'",
-            "kernel32.lib", "advapi32.lib", "bcrypt.lib", "nt-readonly.lib"]
+            "kernel32.lib", "advapi32.lib", "bcrypt.lib", "nt-readonly.lib", "libvcruntime.lib"]
         if main_file == "bootstrap.c":
             command.extend(["display-name.res", "ole32.lib", "bstr-named.lib",
                             "/nodefaultlib:oleaut32.lib", "rpcrt4.lib", "uuid.lib"])

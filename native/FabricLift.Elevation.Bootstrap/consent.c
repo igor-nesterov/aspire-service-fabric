@@ -62,9 +62,9 @@ static HRESULT STDMETHODCALLTYPE names(IDispatch *self, REFIID iid, LPOLESTR *st
 {
     (void)self; (void)locale;
     if (!out) return E_POINTER;
-    for (UINT i = 0; i < count; ++i) out[i] = DISPID_UNKNOWN;
-    if (!iid || !IsEqualIID(iid, &IID_NULL)) return DISP_E_UNKNOWNINTERFACE;
     if (!strings || count != 1 || !strings[0]) return E_INVALIDARG;
+    *out = DISPID_UNKNOWN;
+    if (!iid || !IsEqualIID(iid, &IID_NULL)) return DISP_E_UNKNOWNINTERFACE;
     *out = equals(strings[0], L"Bind") ? 2 : equals(strings[0], L"Begin") ? 1 : DISPID_UNKNOWN;
     return *out == DISPID_UNKNOWN ? DISP_E_UNKNOWNNAME : S_OK;
 }
