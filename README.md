@@ -3,7 +3,7 @@
 <p align="center"><strong>Your Service Fabric cluster, in the Aspire dashboard.</strong></p>
 
 <p align="center">
-  <a href="https://www.nuget.org/packages/ServiceFabric.Aspire.Hosting/17.0.1-preview.2">NuGet package</a> &middot;
+  <a href="https://www.nuget.org/packages/ServiceFabric.Aspire.Hosting">NuGet package</a> &middot;
   <a href="#quickstart">Quickstart</a> &middot;
   <a href="#deploy-your-projects">Deploy your projects</a> &middot;
   <a href="./samples/README.md">Sample AppHost</a>
@@ -27,7 +27,7 @@ at `127.0.0.1:19000`, and the Service Fabric management cmdlets available in
 Windows PowerShell 5.1. From the AppHost directory, install the preview:
 
 ```powershell
-dotnet add package ServiceFabric.Aspire.Hosting --version 17.0.1-preview.2
+dotnet add package ServiceFabric.Aspire.Hosting --version 17.0.1-preview.3
 ```
 
 In `Program.cs`, describe your **existing** node types and counts. For example,

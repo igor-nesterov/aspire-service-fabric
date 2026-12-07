@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <PackageId>ServiceFabric.Aspire.Hosting</PackageId>
-    <Version>17.0.1-preview.2</Version>
+    <Version>17.0.1-preview.3</Version>
     <Description>Local Windows Service Fabric integration for Aspire AppHosts.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>

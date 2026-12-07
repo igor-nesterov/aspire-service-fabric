@@ -1,7 +1,7 @@
 # FabricLift guest sample
 
 The source tree in this guide packages `ServiceFabric.Aspire.Hosting`
-`17.0.1-preview.2`.
+`17.0.1-preview.3`.
 
 On Windows with .NET 10, Aspire 17, a trusted ASP.NET Core development
 certificate, Windows PowerShell 5.1 with policy permitting local scripts, and

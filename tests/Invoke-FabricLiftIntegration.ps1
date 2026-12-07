@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
 $repo = Split-Path $PSScriptRoot
-$version = '17.0.1-preview.2'
+$version = '17.0.1-preview.3'
 $packageName = "ServiceFabric.Aspire.Hosting.$version.nupkg"
 if (-not $PackagePath) {
     $PackagePath = Join-Path $repo "artifacts/lifecycle-candidate/$packageName"
