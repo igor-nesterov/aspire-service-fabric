@@ -30,7 +30,7 @@ def main():
     env = {**os.environ, "TEMP": str(out), "TMP": str(out)}
     for key in ("CL", "_CL_", "LINK", "_LINK_"):
         env.pop(key, None)
-    for name in ("install.h", "install.c", "policy.c", "bootstrap.c", "policy_tests.c", "ntdll.def"):
+    for name in ("install.h", "install.c", "policy.c", "bootstrap.c", "policy_tests.c", "startup.c", "ntdll.def"):
         shutil.copyfile(SOURCE / name, out / name)
 
     def run(*args):
@@ -40,10 +40,11 @@ def main():
     run(lib, "/nologo", "/machine:x64", "/def:ntdll.def", "/out:nt-readonly.lib")
 
     def compile_image(main_file, name):
-        # No /ENTRY, /NODEFAULTLIB, handwritten load-config, or post-link repair.
+        # Use the toolchain's load config and /GS support, not its general-purpose mainCRTStartup.
         command = [cl, "/nologo", "/TC", "/std:c17", "/O2", "/W4", "/MT", "/GS",
-            "/D_WIN32_WINNT=0x0A00", "/DPSAPI_VERSION=2", main_file, "policy.c", "install.c",
+            "/D_WIN32_WINNT=0x0A00", "/DPSAPI_VERSION=2", main_file, "policy.c", "install.c", "startup.c",
             "/Fe" + name, "/link", "/machine:x64", "/subsystem:console,10.0", "/incremental:no",
+            "/entry:FabricLiftNativeStartup", "/include:_load_config_used", "/opt:ref",
             "/fixed:no", "/dynamicbase", "/highentropyva", "/nxcompat", "/dependentloadflag:0x800",
             "/manifest:embed", "/manifestuac:level='asInvoker' uiAccess='false'",
             "kernel32.lib", "advapi32.lib", "bcrypt.lib", "nt-readonly.lib"]
@@ -52,7 +53,7 @@ def main():
         run(*command)
         if args.compile_only:
             # Compare direct application references to the imports in the linked image.
-            for source in (main_file, "policy.c", "install.c"):
+            for source in (main_file, "policy.c", "install.c", "startup.c"):
                 obj = Path(source).with_suffix(".obj").name
                 symbols = subprocess.check_output(["dumpbin.exe", "/nologo", "/symbols", obj],
                                                   cwd=out, env=env, text=True, errors="replace")
