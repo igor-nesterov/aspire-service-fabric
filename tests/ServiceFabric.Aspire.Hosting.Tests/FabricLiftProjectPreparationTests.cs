@@ -1145,7 +1145,13 @@ public sealed class FabricLiftProjectPreparationTests
         var model =
             provider.GetService<DistributedApplicationModel>()
             ?? new DistributedApplicationModel(builder.Resources);
-        var worker = CreateWorker(builder, provider);
+        var cluster = model.Resources.OfType<ServiceFabricClusterResource>().Single();
+        // These Fresh fixtures exercise offline preparation, independent of the operator's token.
+        using var dedicatedWorker =
+            cluster.Mode == ServiceFabricClusterMode.Fresh
+                ? FabricLiftWorkerFixture.Create(cluster, notifications, static () => true)
+                : null;
+        var worker = (IHostedService?)dedicatedWorker ?? CreateWorker(builder, provider);
 
         await builder
             .Eventing.PublishAsync(new AfterResourcesCreatedEvent(provider, model), cts.Token)

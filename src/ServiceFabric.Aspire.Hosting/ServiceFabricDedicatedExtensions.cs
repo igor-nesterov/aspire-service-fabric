@@ -18,4 +18,17 @@ public static class ServiceFabricDedicatedExtensions
         cluster.Resource.SetDedicatedOverwrite(force);
         return cluster;
     }
+
+    /// <summary>Selects the elevation policy after <c>UseDedicatedCluster</c>. This call never prompts.</summary>
+    /// <param name="cluster">Cluster already configured for dedicated mode.</param>
+    /// <param name="mode">Elevation policy to use when starting the AppHost.</param>
+    public static IResourceBuilder<ServiceFabricClusterResource> WithElevation(
+        this IResourceBuilder<ServiceFabricClusterResource> cluster,
+        ServiceFabricElevationMode mode
+    )
+    {
+        ArgumentNullException.ThrowIfNull(cluster);
+        cluster.Resource.SetDedicatedElevation(mode);
+        return cluster;
+    }
 }

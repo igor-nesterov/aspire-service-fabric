@@ -124,6 +124,11 @@ public static class ServiceFabricHostingExtensions
 
         if (builder.ExecutionContext.IsRunMode)
         {
+            builder.Services.AddSingleton(
+                new FabricLiftElevationStartup.Settings(cluster, builder.AppHostAssembly)
+            );
+            builder.Services.AddHostedService<FabricLiftElevationStartup>();
+
             var initialized = new TaskCompletionSource(
                 TaskCreationOptions.RunContinuationsAsynchronously
             );

@@ -9,9 +9,15 @@ internal sealed class FabricLiftWorker(
     ServiceFabricClusterResource cluster,
     Task resourcesCreated,
     ResourceNotificationService notifications,
-    ILogger<FabricLiftWorker> logger
+    ILogger logger,
+    Func<bool>? hasAdministratorRights = null
 ) : BackgroundService
 {
+    private const string DedicatedElevationRequired =
+        "FabricLift dedicated mode requires an elevated AppHost, including when reusing a cluster. "
+        + "Start AppHost from an Administrator terminal. This worker will not prompt. "
+        + "No package work or cluster changes occurred.";
+
     private readonly FabricLiftNotifications _state = new(notifications);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -25,6 +31,19 @@ internal sealed class FabricLiftWorker(
                         "FabricLift requires Windows PowerShell 5.1 and a local Service Fabric installation."
                     )
                     .ConfigureAwait(false);
+                return;
+            }
+
+            if (
+                cluster.Mode == ServiceFabricClusterMode.Fresh
+                && !(
+                    hasAdministratorRights?.Invoke()
+                    ?? FabricLiftElevationStartup.HasEffectiveAdministratorRights()
+                )
+            )
+            {
+                logger.LogWarning("{Reason}", DedicatedElevationRequired);
+                await PublishClusterFailureAsync(DedicatedElevationRequired).ConfigureAwait(false);
                 return;
             }
 
