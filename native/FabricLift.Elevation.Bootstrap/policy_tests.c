@@ -40,10 +40,10 @@ int main(void)
         CHECK(!make_context(&ctx, L"C:\\Program Files", bad[i]));
     }
     PSID installer;
-    CHECK(ConvertStringSidToSidW(L"S-1-5-80-956008885-3418061346-2774149203-2601054507-3209781239", &installer));
+    CHECK(ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &installer));
     CHECK(classify(L"O:SYD:(A;;FA;;;BA)(A;;FRFX;;;BU)", FALSE, installer));
     CHECK(classify(L"O:BAD:(A;OICIIO;GA;;;CO)", FALSE, installer));
-    CHECK(classify(L"O:S-1-5-80-956008885-3418061346-2774149203-2601054507-3209781239D:(A;;FA;;;SY)", FALSE, installer));
+    CHECK(classify(L"O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:(A;;FA;;;SY)", FALSE, installer));
     CHECK(!classify(L"O:BUD:(A;;FA;;;BA)", FALSE, installer));
     CHECK(!classify(L"O:SY", FALSE, installer)); // absent DACL
     CHECK(!classify(L"O:SYD:NO_ACCESS_CONTROL", FALSE, installer)); // null DACL

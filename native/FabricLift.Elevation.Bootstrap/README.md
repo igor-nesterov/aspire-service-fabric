@@ -1,6 +1,6 @@
-# FabricLift native installation diagnostic (Windows x64)
+# FabricLift native elevation bootstrap (Windows x64)
 
-**Validation candidate only. No verified installation or privileged execution.**
+**Validation candidate only. Do not register or elevate this candidate.**
 The hosted MSVC compile check and the ordinary-user runtime check are separate
 gates. Neither one tests a live machine installation.
 
@@ -8,20 +8,22 @@ gates. Neither one tests a live machine installation.
 does **this running native image**, in its fixed machine installation, match
 the separately protected version manifest along with the entire fixed worker
 payload? It takes no path or digest arguments. Run as an ordinary user.
-**It never starts the worker or enables execution**, even on success.
+**That switch never starts the worker**, even on success.
 
 ## Operator interface
 
 | Single literal switch | Exit | Meaning |
 | --- | ---: | --- |
-| `--verify-install` | 0 | All local install checks passed at inspection time; no execution mode. |
+| `--verify-install` | 0 | All local install checks passed at inspection time; worker not started. |
 | `--verify-install` | 3 | Not verified. Fixed diagnostic identifies the failed gate; no action. |
 | `--version` | 0 | `fabriclift-elevation-bootstrap/v1` (interface identity, not trust). |
-| `--help` | 0 | List the three switches. |
-| Other input, including `execute`, IDs, digests, paths or extra arguments | 2 | Refused, no output. |
+| `--help` | 0 | List the three public diagnostic switches. |
+| `--dedicated <id> <pid>` | worker status | Private worker entry; see prerequisites below. |
+| Other input, including `execute`, digests, paths or extra arguments | 2 | Refused, no output. |
 
-Output is ASCII on stdout with a final LF; nothing on stderr. Exit 1 means
-output failed. A failed DLL-search guard refuses all modes (3). Missing
+Diagnostic output is ASCII on stdout with a final LF; nothing on stderr. Exit 1
+means diagnostic output failed. A failed DLL-search guard refuses all modes
+(3, or 1 if its diagnostic could not be written). Missing
 required OS imports can prevent entry altogether. Switches are case-sensitive
 and unquoted; space/tab delimit tokens. The image-name token is skipped,
 never used to locate or authenticate a file. Diagnostics never echo input.
@@ -96,29 +98,69 @@ switch exists in the product.
    a read-only data mapping of the installed EXE with the running image section
    via `NtAreMappedFilesTheSame`, not argv, PID, basename or digest alone.
    Microsoft CNG hashes the bytes read from each inspected handle.
-5. Construct startup **data only**: absolute worker is the fixed
-   `fabriclift-elevated.exe`; working directory is the verified version
-   directory; Unicode environment block is exactly `SystemRoot=<OS Windows
-   directory>\0\0`. No inherited entries, `PATH`, CLR hooks, profiling flags,
-   current-directory probes or tool-cache fallback. Nothing changes the
-   current directory, applies this block, or starts a CLR.
+5. Construct startup data for the fixed version directory and OS `SystemRoot`.
+   The diagnostic does not change current directory, apply the environment
+   block, or load a CLR.
 
-### What does not pass from this check to a future run
+### Private dedicated entry
 
-Success describes a read-only snapshot; it is not a capability, receipt,
-proof of runtime selection or workload authorization. Handles close before
-return. Output from a different/untrusted program is not an attestation.
-There is no new registration, publisher validation, protected manifest
-provisioning, framework/runtime proof, caller or policy check, transaction
-reservation, launch or lifecycle operation here. Existing managed setup does
-not install this layout. **Do not register or elevate this candidate.**
+`--dedicated <id> <pid>` accepts exactly 32 lowercase hexadecimal ID digits
+and 1–10 unquoted ASCII decimal PID digits representing a nonzero Windows
+DWORD. It accepts no request payload, script, path, runtime, or option
+override. The image is `asInvoker` and never requests elevation. A dedicated
+run reopens and verifies the installation in its own process and requires
+enabled Administrators membership. An earlier diagnostic is not a capability.
+Neither ID nor PID proves caller identity or authorizes a transaction: managed
+worker owns caller authentication, authorization, and transaction lifecycle.
 
-Any future protected entry would need separately approved trusted setup and
-activation, repeat checks within its own protected lifetime, bind the exact
-worker and machine runtime, and consume only a fixed verified startup context.
-It must not treat a prior diagnostic, transaction ID or request digest as
-permission. The existing dedicated lifecycle owner remains the only intended
-operation owner; the CLI/shim is not a launcher.
+Trusted setup must separately authenticate and provision a private **Windows
+x64 Microsoft.NETCore.App 10.0.15 runtime** as a flat regular-file copy of
+that redistributable's `shared\Microsoft.NETCore.App\10.0.15` directory:
+
+```text
+<ProgramFiles64>\FabricLift\Elevation\17.0.1-preview.2.runtime-10.0.15\
+    .version
+    coreclr.dll
+    clrjit.dll
+    System.Private.CoreLib.dll
+    System.Runtime.dll
+    ...remaining files from the same runtime redistributable...
+```
+
+The bootstrap checks the exact runtime directory on the anchored physical
+system volume, validates the redistributable's build/version marker, pins
+the exact 189-file name inventory, and verifies each nonempty file's
+canonical path, ownership, DACL, regular-file type and single link. It
+rejects nested directories, reparse points and invalid names. It holds the
+install and runtime handles without write/delete sharing
+(except the existing OS ancestor exceptions) through process teardown.
+Runtime ACL and layout checks do not authenticate redistributable bytes;
+the trusted installer must independently authenticate them and build the
+private directory with protected permissions from creation. Do not
+populate it from a formerly user-writable source. Missing or unsupported
+runtime does not fall back to another patch, architecture, root or host.
+
+The native process replaces the entire environment with `SystemRoot` and
+`DOTNET_EnableDiagnostics=0` and sets its current directory to the verified
+version directory before loading `coreclr.dll` by physical path. Its DLL
+load uses only the verified runtime directory and System32. The CLR receives
+explicit verified framework/worker assembly paths and the fixed runtime
+native search directory. The host calls the sealed `fabriclift-elevated.dll`
+entry with exactly `["--dedicated", "<id>", "<pid>"]` (including the original
+PID digits). It does not launch the apphost or muxer or evaluate a
+runtimeconfig, deps resolver, SDK/global.json, user runtime, servicing
+location, or shared package/dependency cache. The worker must need only the
+fixed framework and its embedded assets; extra dependencies are unsupported.
+The apphost, deps and runtimeconfig remain part of the five-file seal, not
+runtime inputs. `Environment.ProcessPath` denotes the native bootstrap.
+
+After parsing: exit 3 means install or administrator gate refused; exit 4
+means fixed runtime, process context or CLR hosting failed. No native
+diagnostic is emitted for these dedicated failures. Successful hosting
+returns the CLR's latched managed exit code (which can overlap native
+codes); a managed process exit or fatal CLR/OS error can terminate directly.
+No registration, transaction reservation, or UAC machinery is implemented
+in this native entry. The existing setup does not provision this runtime.
 
 ## Offline producer build and checks
 
@@ -141,7 +183,7 @@ py -3.11 -I -B native\FabricLift.Elevation.Bootstrap\build.py "%TEMP%\fabriclift
 The build copies native inputs to scratch, keeps `/MT /GS` and
 `/DEPENDENTLOADFLAG:0x800`, and never installs tools. Its small entry point
 calls Microsoft's [`__security_init_cookie`](https://learn.microsoft.com/en-us/cpp/c-runtime-library/reference/security-init-cookie)
-before entering the diagnostic. Neither executable needs the full CRT
+before entering native `main`. Neither executable needs the full CRT
 argument, console or environment initialization. The four additional
 Kernel32 calls read the process ID, thread ID, system time and performance
 counter to initialize the security cookie. The verifier still checks actual
@@ -150,6 +192,11 @@ exact status/stdout/stderr from product `--help` before building or running
 the policy fixture. No later test masks startup failure. CRT imports are
 **not** enrolled automatically: any new import stops validation for review.
 No package or machine installation is built.
+
+The dedicated path adds five reviewed static imports: `CheckTokenMembership`
+from Advapi32; `GetProcAddress`, `LoadLibraryExW`, `SetCurrentDirectoryW` and
+`SetEnvironmentStringsW` from Kernel32. The three CLR hosting exports are
+resolved only after verification and are not PE imports.
 
 The [PR compile check](../../.github/workflows/native-validation.yml) passes
 `--compile-only` to the same script. It requires the same static checks on

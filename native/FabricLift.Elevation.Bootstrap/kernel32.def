@@ -15,14 +15,18 @@ EXPORTS
     GetFinalPathNameByHandleW
     GetLastError
     GetModuleHandleW
+    GetProcAddress
     GetStdHandle
     GetSystemWindowsDirectoryW
     GetVolumeInformationByHandleW
     K32GetMappedFileNameW
+    LoadLibraryExW
     LocalFree
     MapViewOfFile
     QueryDosDeviceW
     ReadFile
+    SetCurrentDirectoryW
     SetDefaultDllDirectories
+    SetEnvironmentStringsW
     UnmapViewOfFile
     WriteFile

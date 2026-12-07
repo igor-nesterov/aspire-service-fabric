@@ -2,7 +2,7 @@
 #include <stddef.h>
 
 const WCHAR *const files[CONSTITUENTS] = {
-    ENTRY_NAME, WORKER_NAME, L"fabriclift-elevated.dll",
+    ENTRY_NAME, WORKER_NAME, WORKER_DLL,
     L"fabriclift-elevated.deps.json", L"fabriclift-elevated.runtimeconfig.json"
 };
 

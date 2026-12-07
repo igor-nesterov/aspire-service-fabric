@@ -153,11 +153,14 @@ def smoke(image, data):
         (["--version"], 0, version),
         (["--help"], 0, HELP),
         (["--verify-install"], 3, REFUSAL),
+        (["--dedicated", "1" * 32, str(os.getpid())], 3, b""),
     ]
     for args in ([], [""], ["--HELP"], ["--version", ""], ["--version=1"],
                  ["--help", "--version"], ["unused.txt"], ["execute"],
                  ["execute", "0" * 32, "0" * 64], ["--verify-install", "0" * 64],
-                 ["--verify-install", r"C:\fake"], ["--verify-install=manifest"]):
+                 ["--verify-install", r"C:\fake"], ["--verify-install=manifest"],
+                 ["--dedicated", "bad-id", "1"], ["--dedicated", "1" * 32, "0"],
+                 ["--dedicated", "1" * 32, "1", "extra"]):
         cases.append((args, 2, b""))
     with tempfile.TemporaryDirectory(dir=image.parent, prefix="bootstrap smoke ") as scratch:
         exe = Path(scratch) / NAME

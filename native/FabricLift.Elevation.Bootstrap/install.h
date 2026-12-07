@@ -9,6 +9,7 @@
 #define VERSION_W WIDEN(INSTALL_VERSION)
 #define ENTRY_NAME L"fabriclift-elevation-bootstrap.exe"
 #define WORKER_NAME L"fabriclift-elevated.exe"
+#define WORKER_DLL L"fabriclift-elevated.dll"
 #define INSTALL_SUFFIX L"\\FabricLift\\Elevation\\" VERSION_W
 #define CONSTITUENTS 5
 #define PATH_CAP 512
@@ -39,5 +40,16 @@ typedef enum {
     VERIFIED, NOT_INSTALLED_IMAGE, LOCATION_UNPROVEN, UNSAFE_CHAIN,
     BAD_CONTENTS, BAD_MANIFEST, UNSAFE_FILE, WRONG_BACKING, WRONG_DIGEST
 } InstallResult;
-InstallResult verify_install(void);
+
+// Install seal alone is not a CLR/runtime trust proof or workload authorization.
+typedef struct {
+    StartupContext context;
+    WCHAR volume[PATH_CAP];
+    HANDLE held[5 + 1 + CONSTITUENTS];
+    DWORD count;
+} VerifiedInstall;
+
+InstallResult open_verified_install(VerifiedInstall *install);
+void close_verified_install(VerifiedInstall *install);
+DWORD run_verified_dedicated(const VerifiedInstall *install, const char *id, const char *pid);
 #endif

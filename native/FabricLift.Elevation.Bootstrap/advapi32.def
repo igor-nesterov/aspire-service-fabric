@@ -1,5 +1,6 @@
 LIBRARY ADVAPI32.dll
 EXPORTS
+    CheckTokenMembership
     ConvertStringSidToSidW
     EqualSid
     GetAce
