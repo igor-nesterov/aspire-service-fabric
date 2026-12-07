@@ -16,13 +16,13 @@ dotnet pack src/ServiceFabric.Aspire.Hosting/ServiceFabric.Aspire.Hosting.csproj
 ```
 
 By default the runner tests
-`artifacts/lifecycle-candidate/ServiceFabric.Aspire.Hosting.17.0.1-preview.2.nupkg`.
+`artifacts/lifecycle-candidate/ServiceFabric.Aspire.Hosting.17.0.1-preview.3.nupkg`.
 Use `-PackagePath` for another copy of that package and optionally
 `-PackageSha256` with an independently recorded digest to pin an exact build.
 Without a pin, the runner reports the staged candidate's SHA-256 but does not
 establish provenance. In either case it checks NuGet's SHA-512 against the
 candidate and verifies the restored and runtime DLLs against the archive.
-This runner consumes the supplied locally built `17.0.1-preview.2` package.
+This runner consumes the supplied locally built `17.0.1-preview.3` package.
 It does not validate the published NuGet copy, if one exists.
 
 ```powershell
