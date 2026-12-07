@@ -1,0 +1,4 @@
+LIBRARY RPCRT4.dll
+EXPORTS
+    RpcServerInqCallAttributesW
+    RpcServerTestCancel

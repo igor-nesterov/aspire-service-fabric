@@ -18,7 +18,7 @@ payload? It takes no path or digest arguments. Run as an ordinary user.
 | `--verify-install` | 3 | Not verified. Fixed diagnostic identifies the failed gate; no action. |
 | `--version` | 0 | `fabriclift-elevation-bootstrap/v1` (interface identity, not trust). |
 | `--help` | 0 | List the three public diagnostic switches. |
-| `--dedicated <id> <pid>` | worker status | Private worker entry; see prerequisites below. |
+| `-Embedding` | 3/4 or worker status | Private COM startup. Scratch and ordinary tokens refuse before COM registration. |
 | Other input, including `execute`, digests, paths or extra arguments | 2 | Refused, no output. |
 
 Diagnostic output is ASCII on stdout with a final LF; nothing on stderr. Exit 1
@@ -75,7 +75,7 @@ switch exists in the product.
 1. An accepted PE must have no CLR, TLS or delay imports. Its dependent-load flags restrict
    static DLL search to System32 on supported Windows; native entry calls
    `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` before options.
-   Only allowlisted Kernel32, Advapi32, BCrypt and Ntdll functions are imported.
+   The build checks every named OS import against the reviewed `.def` files.
 2. The mapped executable name must equal the expected NT path. The mapped
    OS KnownDLL `ntdll.dll`, `GetSystemWindowsDirectoryW`, fixed drive type
    and direct `QueryDosDeviceW` mapping must agree on the physical system
@@ -102,16 +102,67 @@ switch exists in the product.
    The diagnostic does not change current directory, apply the environment
    block, or load a CLR.
 
-### Private dedicated entry
+### Dedicated local server and caller binding
 
-`--dedicated <id> <pid>` accepts exactly 32 lowercase hexadecimal ID digits
-and 1–10 unquoted ASCII decimal PID digits representing a nonzero Windows
-DWORD. It accepts no request payload, script, path, runtime, or option
-override. The image is `asInvoker` and never requests elevation. A dedicated
-run reopens and verifies the installation in its own process and requires
-enabled Administrators membership. An earlier diagnostic is not a capability.
-Neither ID nor PID proves caller identity or authorizes a transaction: managed
-worker owns caller authentication, authorization, and transaction lifecycle.
+Only exact `-Embedding` reaches the startup gates. No command line supplies a
+transaction, PID or worker choice. `--dedicated` returns 2 even with valid
+arguments. Trusted future setup must register only FabricLift's HKLM class
+`{9A1F6055-0E01-5B39-83F2-DA9EFE419174}` with fixed protected
+`ServerExecutable`. STRINGTABLE 101 is its en-US display label. This EXE
+neither registers machine configuration nor requests elevation. The approved
+client must initiate ordinary visible UAC from the interactive medium token.
+Silent admin consent policy is refused. A full token is not a receipt for a
+particular click; OS policy, trusted setup and the client consent path matter.
+
+The server verifies and retains the install and runtime, sanitizes cwd and
+environment, checks enabled administrator membership, full/high token and its
+linked limited/medium token in a nonzero interactive session, then initializes
+an MTA. Its absolute COM access descriptor grants local execution only to the
+linked user and SYSTEM. Calls require authenticated WinNT packet privacy;
+the caller must permit at least identification. No custom marshaler is supplied;
+`EOAC_NO_CUSTOM_MARSHAL` and `EOAC_DISABLE_AAA` restrict COM. One
+`REGCLS_SINGLEUSE` local class and an independent one-create guard expose
+only `IUnknown`/`IDispatch` on the instance, with no type library.
+
+| Synchronous method | Arguments in client order | Result |
+| --- | --- | --- |
+| `Bind` (DISPID 2) | canonical nonzero 32-lowercase-hex `VT_BSTR`, positive PID `VT_I4` | fresh 64-lowercase-hex `VT_BSTR` challenge |
+| `Begin` (DISPID 1) | same ID, PID, challenge (`VT_BSTR`) | actual native server PID `VT_I4` |
+
+`Invoke` accepts only `IID_NULL`, `DISPATCH_METHOD`, positional arguments in
+reverse `DISPPARAMS` order and exact types/counts. BSTR lengths are counted in
+bytes. Bind queries the current local RPC, takes a query/synchronize process
+handle and returns 256 bits of CNG randomness. It grants no authority.
+Both methods require the process token **and** the authenticated COM call's
+effective token to match the server's linked user, session, authentication
+LUID, medium integrity and limited elevation. The server reverts impersonation
+before inspecting the captured token or doing any work.
+
+[`RPC_QUERY_CLIENT_PID`](https://learn.microsoft.com/windows/win32/api/rpcasync/ns-rpcasync-rpc_call_attributes_v2_w)
+works only for `ncalrpc`; `ClientPID` is a number, not a handle. The server
+queries it inline on the RPC dispatch thread and refuses missing context,
+wrong interface/opnum, anonymous, remote or unsupported calls. Begin checks
+the private challenge, then checks the **original held process** alive on
+both sides of a fresh caller check. If Bind's PID raced exit before pinning,
+the dead caller cannot receive and use the reply. A different live PID
+cannot use a forwarded challenge. No second process open in native code.
+
+**Client ordering:** copy the returned PID, release the proxy, then authenticate
+the server and pipes. No third application call or GC rendezvous is required.
+The MTA controller revokes the class and, if still connected, calls
+[`CoDisconnectObject`](https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-codisconnectobject)
+on its own static dispatch object. The standard marshaler defers disconnect
+until pending calls have returned. Only the controller's reference may remain
+before entering the CLR. No pipe wait on an RPC thread. The absolute
+30-second registration window covers both calls and connection rundown;
+calls cannot extend it. Missing proof or delayed rundown refuses. The original process
+handle stays open through the sealed worker's independent live process and
+both pipe endpoint checks ([Windows PID lifetime](https://devblogs.microsoft.com/oldnewthing/20110107-00/?p=11803)).
+The challenge is neither a command nor an authorization independent of the
+calling process. A compromised caller or trusted machine administrator is
+outside this boundary.
+
+### Fixed worker hosting
 
 Trusted setup must separately authenticate and provision a private **Windows
 x64 Microsoft.NETCore.App 10.0.15 runtime** as a flat regular-file copy of
@@ -140,27 +191,22 @@ private directory with protected permissions from creation. Do not
 populate it from a formerly user-writable source. Missing or unsupported
 runtime does not fall back to another patch, architecture, root or host.
 
-The native process replaces the entire environment with `SystemRoot` and
+The preparation routine replaces the entire environment with `SystemRoot` and
 `DOTNET_EnableDiagnostics=0` and sets its current directory to the verified
 version directory before loading `coreclr.dll` by physical path. Its DLL
 load uses only the verified runtime directory and System32. The CLR receives
 explicit verified framework/worker assembly paths and the fixed runtime
 native search directory. The host calls the sealed `fabriclift-elevated.dll`
-entry with exactly `["--dedicated", "<id>", "<pid>"]` (including the original
-PID digits). It does not launch the apphost or muxer or evaluate a
+entry with exactly `["--dedicated", "<id>", "<pid>"]`. It does not launch the apphost or muxer or evaluate a
 runtimeconfig, deps resolver, SDK/global.json, user runtime, servicing
 location, or shared package/dependency cache. The worker must need only the
 fixed framework and its embedded assets; extra dependencies are unsupported.
 The apphost, deps and runtimeconfig remain part of the five-file seal, not
 runtime inputs. `Environment.ProcessPath` denotes the native bootstrap.
 
-After parsing: exit 3 means install or administrator gate refused; exit 4
-means fixed runtime, process context or CLR hosting failed. No native
-diagnostic is emitted for these dedicated failures. Successful hosting
-returns the CLR's latched managed exit code (which can overlap native
-codes); a managed process exit or fatal CLR/OS error can terminate directly.
-No registration, transaction reservation, or UAC machinery is implemented
-in this native entry. The existing setup does not provision this runtime.
+These are prerequisites, not instructions to install this candidate.
+Compile/static inspection and pure fixtures cannot verify a live UAC or
+DCOM configuration. Live testing requires separate approval.
 
 ## Offline producer build and checks
 
@@ -193,10 +239,30 @@ the policy fixture. No later test masks startup failure. CRT imports are
 **not** enrolled automatically: any new import stops validation for review.
 No package or machine installation is built.
 
-The dedicated path adds five reviewed static imports: `CheckTokenMembership`
-from Advapi32; `GetProcAddress`, `LoadLibraryExW`, `SetCurrentDirectoryW` and
-`SetEnvironmentStringsW` from Kernel32. The three CLR hosting exports are
-resolved only after verification and are not PE imports.
+The product expects 85 named imports, including the four CRT calls. New
+imports beyond the prior 52-import guarded worker are limited to:
+
+- Ole32: MTA initialization/teardown, explicit security, fixed in-memory
+  factory publication/revocation, own-instance disconnect, brief caller identification and reversion.
+- OleAut32: counted BSTR byte length and allocation only. No `Invoke`,
+  coercion, type-library loading or variant manipulation helpers.
+- Rpcrt4: `RpcServerInqCallAttributesW` for the *current* local call and
+  `RpcServerTestCancel(NULL)` to require an active, uncancelled call.
+- BCrypt: `BCryptGenRandom` for the per-instance challenge.
+- Advapi32: construct the local-only descriptor; inspect process, linked and
+  call-thread tokens. Kernel32: open/identify/hold the limited process, wait
+  on its state, serialize dispatch and bound the lifetime with event/clock.
+
+Actual linked imports must equal the lists; nothing is enrolled automatically.
+The fixture does not link the server translation units or accept COM/RPC DLLs.
+It runs the same admission reducer against deterministic process objects,
+RPC identities, clock and random data. Cases include death before pin with
+lost reply, replacement before/during Begin, wrong token/PID, missing/changed
+challenge, invalid grammar, replay, expiry and one successful commit.
+The resource verifier requires the product's exact en-US string block
+(#7, slot 5) and `asInvoker` manifest #1; the fixture has only the manifest.
+Neither may declare `autoElevate`. Do not loosen either import or resource
+checks to accommodate unexpected linker output.
 
 The [PR compile check](../../.github/workflows/native-validation.yml) passes
 `--compile-only` to the same script. It requires the same static checks on
@@ -204,6 +270,12 @@ both executables, but does not run them. For same-repository PRs, successful
 builds retain only those two images as a short-lived CI artifact, separate
 from NuGet release artifacts. A green compile check is **not** a passing
 runtime test or authorization to install the helper.
+
+Compile-only command from the x64 Native Tools prompt at repository root:
+
+```text
+py -3.11 -I -B native\FabricLift.Elevation.Bootstrap\build.py --compile-only "%TEMP%\fabriclift-consent-build"
+```
 
 To test a trusted CI build without installing MSVC locally, take the artifact
 from the same repository and reviewed commit. Extract it into a new directory

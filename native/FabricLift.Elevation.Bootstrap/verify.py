@@ -17,11 +17,57 @@ FILES = (NAME, "fabriclift-elevated.exe", "fabriclift-elevated.dll",
 VERSION = "17.0.1-preview.2"
 REFUSAL = b"Not verified: not the fixed installed image; no action.\n"
 HELP = b"fabriclift-elevation-bootstrap.exe --help | --version | --verify-install\n"
+DISPLAY_NAME = "FabricLift Dedicated Deployment Helper"
 
 
 def require(ok, message):
     if not ok:
         raise SystemExit(message)
+
+
+def check_resources(blob, base_rva, *, test_image):
+    """Offsets in directory entries are relative to the root; leaf data uses RVAs."""
+    def span(offset, n):
+        require(0 <= offset <= len(blob) and 0 <= n <= len(blob) - offset,
+                "resource extends outside its data directory")
+        return blob[offset:offset + n]
+
+    def children(node, keys, directory):
+        named, numeric = struct.unpack_from("<HH", span(node, 16), 12)
+        require((named, numeric) == (0, len(keys)), "unexpected resource entries")
+        entries = struct.iter_unpack("<II", span(node + 16, numeric * 8))
+        result = []
+        for expected, (key, child) in zip(keys, entries, strict=True):
+            require(key in expected and child >> 31 == int(directory), "unexpected resource ID or kind")
+            result.append(child & 0x7fffffff)
+        return result
+
+    def payload(type_node, name, languages):
+        lang_node, = children(type_node, [{name}], True)
+        leaf, = children(lang_node, [languages], False)
+        rva, size, _, reserved = struct.unpack("<4I", span(leaf, 16))
+        require(size and reserved == 0, "invalid resource data entry")
+        return span(rva - base_rva, size)
+
+    roots = children(0, [{24}] if test_image else [{6}, {24}], True)
+    if not test_image:
+        # ID 101: block (101 // 16 + 1), slot (101 % 16). Other 15 slots empty.
+        label = DISPLAY_NAME.encode("utf-16le")
+        block = bytes(2 * 5) + struct.pack("<H", len(label) // 2) + label + bytes(2 * 10)
+        require(payload(roots[0], 7, {0x409}) == block, "unexpected STRINGTABLE/#101")
+    manifest = ET.fromstring(payload(roots[-1], 1, {0, 0x409}))
+    asm = "{urn:schemas-microsoft-com:asm.v"
+    v3 = asm + "3}"
+    require(manifest.tag == asm + "1}assembly" and manifest.get("manifestVersion") == "1.0",
+            "unexpected assembly manifest")
+    levels = manifest.findall(".//{*}requestedExecutionLevel")
+    trusted = [level for trust_ns in (asm + "2}", v3) for level in manifest.findall(
+        f"{trust_ns}trustInfo/{trust_ns}security/{v3}requestedPrivileges/{v3}requestedExecutionLevel")]
+    require(len(levels) == 1 and trusted == levels and
+            levels[0].attrib == {"level": "asInvoker", "uiAccess": "false"},
+            "unexpected execution level")
+    for tag in ("dependency", "file", "autoElevate"):
+        require(not manifest.findall(".//{*}" + tag), f"unexpected manifest element: {tag}")
 
 
 def check_pe(data, *, test_image=False):
@@ -72,7 +118,10 @@ def check_pe(data, *, test_image=False):
             "expected initialized security cookie in writable, non-executable data")
     imports, _ = locate(directory(1)[0])
     expected = {}
-    for name in ("kernel32", "advapi32", "bcrypt", "ntdll"):
+    libraries = ["kernel32", "advapi32", "bcrypt", "ntdll"]
+    if not test_image:
+        libraries += ["ole32", "oleaut32", "rpcrt4"]
+    for name in libraries:
         lines = Path(__file__).with_name(name + ".def").read_bytes().splitlines()
         expected[(name + ".dll").encode()] = sorted(line.strip() for line in lines[2:])
     # __security_init_cookie seeds /GS from the process/thread IDs, time and counter.
@@ -82,6 +131,13 @@ def check_pe(data, *, test_image=False):
     ])
     if test_image:
         expected[b"advapi32.dll"].append(b"ConvertStringSecurityDescriptorToSecurityDescriptorW")
+        # A fixture cannot obtain real client identity, generate challenges or host a CLR.
+        for dll, denied in {
+            b"kernel32.dll": {b"OpenProcess", b"LoadLibraryExW", b"GetProcAddress"},
+            b"advapi32.dll": {b"OpenThreadToken", b"OpenProcessToken"},
+            b"bcrypt.dll": {b"BCryptGenRandom"},
+        }.items():
+            expected[dll] = [name for name in expected[dll] if name not in denied]
     actual = {}
     while any(descriptor := read("IIIII", imports)):
         lookup, _, _, dll, iat = descriptor
@@ -90,6 +146,7 @@ def check_pe(data, *, test_image=False):
         thunks, _ = locate(lookup or iat)
         names = []
         while hint_name := read("Q", thunks)[0]:
+            require(not (hint_name >> 63), f"unexpected ordinal import from {dll!r}")
             names.append(string_at(locate(hint_name)[0] + 2))
             thunks += 8
         actual[dll] = sorted(names)
@@ -98,25 +155,17 @@ def check_pe(data, *, test_image=False):
         extra = set(names).difference(expected[dll])
         require(not extra, f"unreviewed imports from {dll!r}: {sorted(extra)!r}")
     if not test_image:
-        require(actual == expected, "PE imports differ from reviewed product allowlists")
+        for dll, names in expected.items():
+            require(actual.get(dll) == names,
+                    f"{dll!r}: actual imports differ from exact reviewed list; "
+                    f"missing {sorted(set(names).difference(actual.get(dll, [])))!r}")
 
-    # Read the actual RT_MANIFEST/#1 resource, not a string elsewhere in the PE.
-    resources, _ = locate(directory(2)[0])
-    node = resources
-    for depth, expected in enumerate((24, 1, None)):
-        require(read("HH", node + 12) == (0, 1), "unexpected resource tree")
-        key, child = read("II", node + 16)
-        require(expected is None or key == expected, "wrong manifest resource")
-        require(child >> 31 == int(depth < 2), "invalid resource node")
-        node = resources + (child & 0x7FFFFFFF)
-    rva, size = read("II", node)
-    start, _ = locate(rva)
-    manifest = ET.fromstring(data[start:start + size])
-    levels = manifest.findall(".//{*}requestedExecutionLevel")
-    require(len(levels) == 1 and levels[0].attrib == {"level": "asInvoker", "uiAccess": "false"},
-            "unexpected execution level")
-    require(not manifest.findall(".//{*}dependency") and not manifest.findall(".//{*}file"),
-            "unexpected manifest dependency")
+    resource_rva, size = directory(2)
+    require(resource_rva and size, "missing resources")
+    start, _ = locate(resource_rva)
+    end, _ = locate(resource_rva + size - 1)
+    require(end == start + size - 1 and end < len(data), "invalid resource extent")
+    check_resources(data[start:end + 1], resource_rva, test_image=test_image)
     print("PE32+ AMD64 console 10.0; ASLR/high entropy/NX; CRT cookie; no CLR/TLS/delay imports; "
           f"asInvoker; System32-only; {sum(map(len, actual.values()))} allowed imports")
 
@@ -153,12 +202,15 @@ def smoke(image, data):
         (["--version"], 0, version),
         (["--help"], 0, HELP),
         (["--verify-install"], 3, REFUSAL),
-        (["--dedicated", "1" * 32, str(os.getpid())], 3, b""),
+        (["-Embedding"], 3, b""),
     ]
     for args in ([], [""], ["--HELP"], ["--version", ""], ["--version=1"],
                  ["--help", "--version"], ["unused.txt"], ["execute"],
                  ["execute", "0" * 32, "0" * 64], ["--verify-install", "0" * 64],
                  ["--verify-install", r"C:\fake"], ["--verify-install=manifest"],
+                 ["-embedding"], ["/Embedding"], ["-Embedding", ""],
+                 ["-Embedding", "1" * 32, str(os.getpid())],
+                 ["--dedicated", "1" * 32, str(os.getpid())],
                  ["--dedicated", "bad-id", "1"], ["--dedicated", "1" * 32, "0"],
                  ["--dedicated", "1" * 32, "1", "extra"]):
         cases.append((args, 2, b""))
@@ -182,6 +234,7 @@ def smoke(image, data):
             require((run.returncode, run.stdout, run.stderr) == (code, output, b""),
                     f"case {case}: exit=0x{run.returncode & 0xffffffff:08X}, "
                     f"stdout={run.stdout!r}, stderr={run.stderr!r}")
+        require(not list(cwd.iterdir()), "unexpected files in invocation directory")
         # Even a complete, correctly hashed lookalike beside a matching manifest
         # is not the machine location. Do not touch a real install.
         pf = cwd / "Program Files"
@@ -227,7 +280,7 @@ def policy_tests(exe, data):
         print(f"policy-tests.exe: exit=0x{run.returncode & 0xffffffff:08X} "
               f"stdout={run.stdout!r} stderr={run.stderr!r}", flush=True)
         require((run.returncode, run.stdout, run.stderr) == (0, b"", b""), "native policy fixture failed")
-    print("Native context, ACL, inventory, mapped-file identity, manifest and CNG digest fixtures passed")
+    print("Native Begin data, context, ACL, inventory, mapped-file identity, manifest and CNG digest fixtures passed")
 
 
 if __name__ == "__main__":

@@ -3,4 +3,5 @@ EXPORTS
     BCryptCreateHash
     BCryptDestroyHash
     BCryptFinishHash
+    BCryptGenRandom
     BCryptHashData

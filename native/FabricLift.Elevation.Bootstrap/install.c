@@ -440,11 +440,16 @@ typedef HRESULT (WINAPI *ClrExecute)(void *, unsigned int, int,
                                      const char **, const char *, unsigned int *);
 typedef HRESULT (WINAPI *ClrShutdown)(void *, unsigned int, int *);
 
-DWORD run_verified_dedicated(const VerifiedInstall *install, const char *id, const char *pid)
+// One process, one install/runtime seal. Never release pins before process exit.
+static Runtime rt;
+static WCHAR clr[PATH_CAP], sealed_cwd[PATH_CAP];
+static const StartupContext *prepared;
+static char app_base[PATH_CAP], assembly[PATH_CAP], native_dirs[PATH_CAP], host[PATH_CAP];
+
+DWORD prepare_verified_dedicated(const VerifiedInstall *install)
 {
-    static Runtime rt;
-    static WCHAR cwd[PATH_CAP], worker[PATH_CAP], native[PATH_CAP], clr[PATH_CAP], image[PATH_CAP];
-    static char app_base[PATH_CAP], assembly[PATH_CAP], native_dirs[PATH_CAP], host[PATH_CAP];
+    WCHAR *cwd = sealed_cwd;
+    static WCHAR worker[PATH_CAP], native[PATH_CAP], image[PATH_CAP];
     if (!administrator()) return 3;
     if (!open_runtime(&rt, install) ||
         !physical_path(cwd, install->volume, install->context.directory) ||
@@ -457,7 +462,14 @@ DWORD run_verified_dedicated(const VerifiedInstall *install, const char *id, con
         !ascii_path(app_base, cwd) || !ascii_path(assembly, worker) ||
         !ascii_path(native_dirs, native) || !ascii_path(host, image) ||
         !set_worker_context(&install->context, cwd)) return 4;
+    prepared = &install->context;
+    return 0;
+}
 
+DWORD run_prepared_dedicated(const char *id, const char *pid)
+{
+    if (!prepared || !administrator() || !set_worker_context(prepared, sealed_cwd)) return 4;
+    prepared = NULL;
     HMODULE module = LoadLibraryExW(clr, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module) return 4;
     ClrInitialize initialize = (ClrInitialize)GetProcAddress(module, "coreclr_initialize");

@@ -51,5 +51,7 @@ typedef struct {
 
 InstallResult open_verified_install(VerifiedInstall *install);
 void close_verified_install(VerifiedInstall *install);
-DWORD run_verified_dedicated(const VerifiedInstall *install, const char *id, const char *pid);
+DWORD prepare_verified_dedicated(const VerifiedInstall *install);
+DWORD run_prepared_dedicated(const char *id, const char *pid);
+DWORD serve_dedicated(void);
 #endif

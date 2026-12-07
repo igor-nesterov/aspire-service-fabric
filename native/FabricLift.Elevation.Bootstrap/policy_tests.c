@@ -1,8 +1,101 @@
 // Separate scratch-only test executable. No alternate root in the product.
 #include "install.h"
+#include "begin-data.h"
 #include <sddl.h>
 
 #define CHECK(x) do { if (!(x)) ExitProcess(__LINE__); } while (0)
+
+typedef struct {
+    DWORD pid, current, pinned, opens, queries, ticks;
+    BOOL wrong_token, kill_in_query, expire_in_query, rng_fails, swap_on_open;
+} Fake;
+static Fake fake;
+static ULONGLONG fake_now(void) { return fake.ticks; }
+static DWORD fake_rpc(void)
+{
+    ++fake.queries;
+    if (fake.kill_in_query) ++fake.current; // Same PID, different process.
+    if (fake.expire_in_query) fake.ticks = 10;
+    return fake.pid;
+}
+static BOOL fake_pin(DWORD pid)
+{
+    ++fake.opens;
+    if (fake.swap_on_open) ++fake.current;
+    fake.pinned = fake.current;
+    return pid == fake.pid;
+}
+static BOOL fake_alive(void) { return fake.pinned && fake.pinned == fake.current; }
+static BOOL fake_flow(void) { return !fake.wrong_token; }
+static BOOL fake_random(WCHAR out[64])
+{
+    for (DWORD i = 0; i < 64; ++i) out[i] = L"0123456789abcdef"[i % 16];
+    return !fake.rng_fails;
+}
+static const BindingOps fake_ops = {fake_now, fake_rpc, fake_pin, fake_alive, fake_flow, fake_random};
+
+static void begin_data_tests(void)
+{
+    WCHAR id[] = L"0123456789abcdef0123456789abcdef";
+    Call bind = { .member = 2, .flags = DISPATCH_METHOD, .count = 2, .pid_type = VT_I4,
+        .id_type = VT_BSTR, .pid = 17, .id = id, .id_bytes = 64 };
+    for (int test = 0; test <= 28; ++test) {
+        Binding b = { .deadline = 10 };
+        fake = (Fake){ .pid = 17, .current = 1 };
+        Call c = bind;
+        switch (test) {
+        case 0: c.member = 1; break; // No Bind.
+        case 1: c.count = 3; break;
+        case 2: c.flags |= DISPATCH_PROPERTYGET; break;
+        case 3: c.named = 1; break;
+        case 4: c.pid_type |= VT_BYREF; break;
+        case 5: c.id_type = VT_DISPATCH; break;
+        case 6: c.pid = 0; break;
+        case 7: c.id_bytes = 65; break;
+        case 8: c.id = L"00000000000000000000000000000000"; break;
+        case 9: c.id = L"0123456789abcdef\000123456789abcdef"; break;
+        case 10: c.id = L"0123456789abcdeF0123456789abcdef"; break;
+        case 11: fake.pid = 18; break;
+        case 12: fake.rng_fails = TRUE; break;
+        case 13: fake.ticks = 10; break;
+        case 28: fake.swap_on_open = TRUE; break;
+        }
+        if (test <= 13) {
+            CHECK(!admit(&b, &c, &fake_ops) && b.phase == CLOSED);
+            continue;
+        }
+        CHECK(admit(&b, &c, &fake_ops) && b.phase == BOUND && fake.opens == 1 && fake.queries == 1);
+        WCHAR answer[64];
+        for (DWORD i = 0; i < 64; ++i) answer[i] = b.challenge[i];
+        c.member = 1; c.count = 3; c.challenge_type = VT_BSTR;
+        c.challenge = answer; c.challenge_bytes = sizeof(answer);
+        switch (test) {
+        case 14: c = bind; break; // No rebinding, even by original client.
+        case 15: c.challenge = NULL; c.challenge_bytes = 0; break; // Lost Bind reply.
+        case 16: answer[63] ^= 1; break;
+        case 17: c.challenge_bytes--; break;
+        case 18: c.challenge_type |= VT_BYREF; break;
+        case 19: c.id = L"1123456789abcdef0123456789abcdef"; break;
+        case 20: c.pid++; break;
+        case 21: fake.pid++; break; // Fresh RPC caller differs.
+        case 22: fake.current = 0; break; // Held process terminated.
+        case 23: fake.current++; break; // Replacement before Begin.
+        case 24: fake.kill_in_query = TRUE; break; // Replacement between liveness checks.
+        case 25: fake.wrong_token = TRUE; break;
+        case 26: fake.expire_in_query = TRUE; break;
+        case 28: // Original died before the pin; replacement did not receive Bind's reply.
+            for (DWORD i = 0; i < 64; ++i) answer[i] = L'0';
+            break;
+        }
+        if (test == 27) {
+            CHECK(admit(&b, &c, &fake_ops) && b.phase == COMMITTED && fake.queries == 2);
+            CHECK(b.pid == 17 && b.id[32] == 0);
+            for (DWORD i = 0; i < 32; ++i) CHECK(b.id[i] == id[i]);
+        }
+        CHECK(!admit(&b, &c, &fake_ops) && b.phase == CLOSED && fake.opens == 1);
+        for (DWORD i = 0; i < 64; ++i) CHECK(!b.challenge[i]);
+    }
+}
 
 static HANDLE fixture(const WCHAR *path)
 {
@@ -24,6 +117,7 @@ static BOOL classify(const WCHAR *sddl, BOOL root, PSID installer)
 int main(void)
 {
     CHECK(SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32));
+    begin_data_tests();
     static StartupContext ctx;
     for (DWORD i = 0; i < PATH_CAP; ++i) ctx.environment[i] = L'!';
     CHECK(make_context(&ctx, L"C:\\Program Files", L"C:\\Windows"));

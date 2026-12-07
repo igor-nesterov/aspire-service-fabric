@@ -1,12 +1,15 @@
 LIBRARY KERNEL32.dll
 EXPORTS
+    AcquireSRWLockExclusive
     CloseHandle
     CompareStringOrdinal
+    CreateEventW
     CreateFileMappingW
     CreateFileW
     ExitProcess
     GetCommandLineW
     GetCurrentProcess
+    GetCurrentThread
     GetDriveTypeW
     GetFileInformationByHandle
     GetFileInformationByHandleEx
@@ -16,17 +19,24 @@ EXPORTS
     GetLastError
     GetModuleHandleW
     GetProcAddress
+    GetProcessId
     GetStdHandle
     GetSystemWindowsDirectoryW
+    GetTickCount64
     GetVolumeInformationByHandleW
     K32GetMappedFileNameW
     LoadLibraryExW
     LocalFree
     MapViewOfFile
+    OpenProcess
     QueryDosDeviceW
     ReadFile
+    ReleaseSRWLockExclusive
     SetCurrentDirectoryW
     SetDefaultDllDirectories
     SetEnvironmentStringsW
+    SetEvent
+    TryAcquireSRWLockExclusive
     UnmapViewOfFile
+    WaitForSingleObject
     WriteFile

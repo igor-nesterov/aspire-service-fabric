@@ -1,4 +1,4 @@
-// Native install diagnostic and private, fixed dedicated-worker entry.
+// Native install diagnostic. No CLI path to the dedicated worker.
 #include "install.h"
 
 static int separator(WCHAR c)
@@ -43,32 +43,6 @@ static int only_option(const WCHAR *p, const WCHAR *literal)
     while (separator(*p))
         ++p;
     return !*p;
-}
-
-static int dedicated_arguments(const WCHAR *p, char id[33], char pid[11])
-{
-    for (const WCHAR *verb = L"--dedicated"; *verb; ++verb)
-        if (*p++ != *verb) return 0;
-    if (!separator(*p)) return 0;
-    do { ++p; } while (separator(*p));
-    for (DWORD i = 0; i < 32; ++i) {
-        WCHAR c = *p++;
-        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return 0;
-        id[i] = (char)c;
-    }
-    id[32] = 0;
-    if (!separator(*p)) return 0;
-    do { ++p; } while (separator(*p));
-    DWORD value = 0, digits = 0;
-    while (*p >= L'0' && *p <= L'9') {
-        DWORD digit = (DWORD)(*p - L'0');
-        if (digits == 10 || value > (MAXDWORD - digit) / 10) return 0;
-        value = value * 10 + digit;
-        pid[digits++] = (char)*p++;
-    }
-    pid[digits] = 0;
-    while (separator(*p)) ++p;
-    return value && !*p;
 }
 
 static DWORD write_fixed(const char *text, DWORD length)
@@ -117,14 +91,11 @@ int main(void)
     else if (option && only_option(option, L"--verify-install")) {
         status = report(open_verified_install(&install));
         close_verified_install(&install);
-    } else if (option) {
-        char id[33], pid[11];
-        if (dedicated_arguments(option, id, pid)) {
-            if (open_verified_install(&install) != VERIFIED)
-                status = 3;
-            else
-                status = run_verified_dedicated(&install, id, pid);
-            // Dedicated mode holds the install and runtime through process teardown.
+    } else if (option && only_option(option, L"-Embedding")) {
+        status = 3;
+        if (open_verified_install(&install) == VERIFIED) {
+            status = prepare_verified_dedicated(&install);
+            if (!status) status = serve_dedicated();
         }
     }
     ExitProcess(status);

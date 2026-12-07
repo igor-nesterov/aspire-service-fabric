@@ -22,15 +22,16 @@ def main():
     if not args.compile_only:
         medium_system_root()
     require(os.environ.get("VSCMD_ARG_TGT_ARCH") == "x64", "existing x64 Native Tools prompt required")
-    cl, lib = shutil.which("cl.exe"), shutil.which("lib.exe")
-    require(cl and lib and os.environ.get("WindowsSdkDir"), "MSVC and Windows SDK required")
+    cl, lib, rc = (shutil.which(tool) for tool in ("cl.exe", "lib.exe", "rc.exe"))
+    require(cl and lib and rc and os.environ.get("WindowsSdkDir"), "MSVC and Windows SDK required")
     out = args.scratch.resolve()
     require(not out.is_relative_to(SOURCE.parents[1]) and not out.exists(), "new external scratch required")
     out.mkdir()
     env = {**os.environ, "TEMP": str(out), "TMP": str(out)}
     for key in ("CL", "_CL_", "LINK", "_LINK_"):
         env.pop(key, None)
-    for name in ("install.h", "install.c", "policy.c", "bootstrap.c", "policy_tests.c", "startup.c", "ntdll.def"):
+    for name in ("install.h", "install.c", "policy.c", "bootstrap.c", "policy_tests.c", "startup.c",
+                 "ntdll.def", "display-name.rc", "begin-data.h", "peer.h", "peer.c", "consent.c", "oleaut32.def"):
         shutil.copyfile(SOURCE / name, out / name)
 
     def run(*args):
@@ -38,22 +39,31 @@ def main():
 
     # One native system symbol; do not depend on private WDK import libraries.
     run(lib, "/nologo", "/machine:x64", "/def:ntdll.def", "/out:nt-readonly.lib")
+    # Import these two documented Automation exports by name, never opaque ordinal.
+    run(lib, "/nologo", "/machine:x64", "/def:oleaut32.def", "/out:bstr-named.lib")
+    run(rc, "/nologo", "/fodisplay-name.res", "display-name.rc")
 
     def compile_image(main_file, name):
         # Use the toolchain's load config and /GS support, not its general-purpose mainCRTStartup.
+        sources = [main_file, "policy.c", "install.c", "startup.c"]
+        if main_file == "bootstrap.c":
+            sources += ["peer.c", "consent.c"]
         command = [cl, "/nologo", "/TC", "/std:c17", "/O2", "/W4", "/MT", "/GS",
-            "/D_WIN32_WINNT=0x0A00", "/DPSAPI_VERSION=2", main_file, "policy.c", "install.c", "startup.c",
+            "/D_WIN32_WINNT=0x0A00", "/DPSAPI_VERSION=2", *sources,
             "/Fe" + name, "/link", "/machine:x64", "/subsystem:console,10.0", "/incremental:no",
             "/entry:FabricLiftNativeStartup", "/include:_load_config_used", "/opt:ref",
             "/fixed:no", "/dynamicbase", "/highentropyva", "/nxcompat", "/dependentloadflag:0x800",
             "/manifest:embed", "/manifestuac:level='asInvoker' uiAccess='false'",
             "kernel32.lib", "advapi32.lib", "bcrypt.lib", "nt-readonly.lib"]
+        if main_file == "bootstrap.c":
+            command.extend(["display-name.res", "ole32.lib", "bstr-named.lib",
+                            "/nodefaultlib:oleaut32.lib", "rpcrt4.lib", "uuid.lib"])
         if args.compile_only:
             command.append("/VERBOSE:LIB")
         run(*command)
         if args.compile_only:
             # Compare direct application references to the imports in the linked image.
-            for source in (main_file, "policy.c", "install.c", "startup.c"):
+            for source in sources:
                 obj = Path(source).with_suffix(".obj").name
                 symbols = subprocess.check_output(["dumpbin.exe", "/nologo", "/symbols", obj],
                                                   cwd=out, env=env, text=True, errors="replace")

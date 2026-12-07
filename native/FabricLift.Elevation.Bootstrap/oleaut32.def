@@ -1,0 +1,4 @@
+LIBRARY OLEAUT32.dll
+EXPORTS
+    SysAllocStringLen
+    SysStringByteLen
